@@ -199,6 +199,8 @@ class VtkMeshRenderer:
         self.volume_actor = None
         self.volume_image = None
         self.volume_property = None
+        self.volume_array = None
+        self.volume_spacing = None
         self.volume_window = (40.0, 400.0)
         self.center = np.zeros(3, dtype=np.float64)
         self.radius = 1.0
@@ -249,6 +251,8 @@ class VtkMeshRenderer:
         self.volume_actor = None
         self.volume_image = None
         self.volume_property = None
+        self.volume_array = None
+        self.volume_spacing = None
         verts = np.ascontiguousarray(verts, dtype=np.float32)
         faces = np.ascontiguousarray(faces, dtype=np.int64)
 
@@ -332,41 +336,50 @@ class VtkMeshRenderer:
 
     @staticmethod
     def _volume_transfer(window_center=40.0, window_width=400.0):
-        """组织 + 骨骼的体渲染传递函数。
+        """按窗宽窗位生成组织 + 骨骼体渲染传递函数。
 
-        颜色只区分空气/软组织/骨；透明度受窗宽窗位影响，使组织窗、骨窗、
-        肺窗在三维体渲染中也有不同表现。空气完全透明。
+        低窗边界以下透明；窗口内软组织逐渐增加透明度；骨组织接近高窗
+        边界/高于窗口时高亮显示。这样拖动窗宽窗位或切换组织窗/骨窗/肺窗
+        会直接改变三维体渲染看到的内容。
         """
-        color = vtk.vtkColorTransferFunction()
-        for hu, rgb in (
-            (-1000, (0.010, 0.010, 0.015)),
-            (-500, (0.070, 0.035, 0.025)),
-            (-200, (0.30, 0.13, 0.09)),
-            (0, (0.62, 0.30, 0.23)),
-            (100, (0.75, 0.42, 0.32)),
-            (300, (0.88, 0.65, 0.52)),
-            (700, (0.97, 0.82, 0.68)),
-            (1000, (1.0, 0.93, 0.83)),
-            (1600, (1.0, 0.98, 0.93)),
-        ):
-            color.AddRGBPoint(hu, *rgb)
-
         center = float(window_center)
         width = max(float(window_width), 1.0)
         low = center - width / 2.0
         high = center + width / 2.0
-        # 固定组织/骨透明度；组织窗、肺窗再适当增强窗口内软组织。
-        points = {
-            -1000: 0.0, -600: 0.0, -300: 0.003,
-            -100: 0.018, 0: 0.035, 100: 0.06,
-            300: 0.14, 500: 0.32, 800: 0.68,
-            1000: 0.85, 1600: 0.95,
+        # 空气区域强制透明；肺窗的低窗边界截到 -900 HU，避免整个空气背景变成雾。
+        effective_low = max(low, -900.0)
+        span = max(high - effective_low, 1.0)
+        opacity_points = {
+            -1000.0: 0.0,
+            effective_low: 0.0,
+            effective_low + 0.15 * span: 0.012,
+            effective_low + 0.35 * span: 0.045,
+            effective_low + 0.55 * span: 0.110,
+            effective_low + 0.75 * span: 0.320,
+            high: 0.760,
+            high + 0.20 * span: 0.900,
+            high + 0.50 * span: 0.960,
+            800.0: 0.760,
+            1000.0: 0.900,
+            1600.0: 0.950,
         }
-        if high <= 600.0:
-            points[float(high)] = max(points.get(float(high), 0.0), 0.12)
         opacity = vtk.vtkPiecewiseFunction()
-        for hu in sorted(points):
-            opacity.AddPoint(float(hu), float(points[hu]))
+        previous_alpha = 0.0
+        for hu in sorted(opacity_points):
+            alpha = max(float(opacity_points[hu]), previous_alpha)
+            opacity.AddPoint(float(hu), alpha)
+            previous_alpha = alpha
+
+        color = vtk.vtkColorTransferFunction()
+        for hu, rgb in (
+            (effective_low - 0.2 * span, (0.008, 0.008, 0.012)),
+            (effective_low, (0.08, 0.04, 0.03)),
+            (effective_low + 0.30 * span, (0.30, 0.12, 0.08)),
+            (effective_low + 0.60 * span, (0.66, 0.30, 0.22)),
+            (high, (0.96, 0.82, 0.67)),
+            (high + 0.40 * span, (1.0, 0.96, 0.88)),
+        ):
+            color.AddRGBPoint(float(hu), *rgb)
         return color, opacity
 
     def set_volume(self, volume, spacing, window_center=40.0, window_width=400.0):
@@ -416,7 +429,7 @@ class VtkMeshRenderer:
         prop.SetSpecular(0.18)
         prop.SetSpecularPower(20.0)
         try:
-            prop.SetScalarOpacityUnitDistance(0.8)
+            prop.SetScalarOpacityUnitDistance(0.35)
         except Exception:
             pass
         self.volume_property = prop
@@ -435,6 +448,8 @@ class VtkMeshRenderer:
         self.actor = None
         self.volume_actor = volume_actor
         self.volume_image = image
+        self.volume_array = vol
+        self.volume_spacing = tuple(float(v) for v in spacing)
         self.volume_window = (float(window_center), float(window_width))
 
         bounds = np.asarray(image.GetBounds(), dtype=np.float64)
@@ -455,14 +470,12 @@ class VtkMeshRenderer:
                 pass
 
     def set_volume_window(self, window_center, window_width):
-        """更新体渲染的窗宽窗位透明度传递函数。"""
+        """更新体渲染的窗宽窗位传递函数（重建体渲染 actor 以确保刷新）。"""
         self.volume_window = (float(window_center), float(window_width))
-        if self.volume_property is not None:
-            try:
-                _, opacity = self._volume_transfer(window_center, window_width)
-                self.volume_property.SetScalarOpacity(opacity)
-            except Exception:
-                pass
+        if self.volume_array is None:
+            return
+        self.set_volume(self.volume_array, self.volume_spacing,
+                        window_center, window_width)
 
 
     def clear(self):
@@ -471,6 +484,8 @@ class VtkMeshRenderer:
         self.volume_actor = None
         self.volume_image = None
         self.volume_property = None
+        self.volume_array = None
+        self.volume_spacing = None
 
     def _update_lights(self, azimuth_deg, elevation_deg):
         if self._fill_light is None or self._rim_light is None:
