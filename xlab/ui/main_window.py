@@ -19,6 +19,10 @@ from PySide6.QtWidgets import (
 )
 
 from ..deps import *
+from ..cbct import (
+    FDK_FILTER_KERNELS, FDK_SCAN_MODES, FDK_POSTPROCESS_METHODS,
+    FDK_MAR_METHODS, FDKConfig, fdk_reconstruct,
+)
 from ..constants import *
 from ..utils import *
 from ..phantom import *
@@ -816,53 +820,127 @@ class MedSimMainWindow(QMainWindow):
         widget = QWidget()
         layout = QVBoxLayout(widget)
 
-        method_group = QGroupBox("重建方式")
-        method_layout = QVBoxLayout()
-        self.recon_method = QComboBox()
-        self.recon_method.addItems(["面绘制 (Marching Cubes)", "体绘制 (MIP)"])
-        method_layout.addWidget(self.recon_method)
-        method_group.setLayout(method_layout)
-        layout.addWidget(method_group)
+        # 1) 重建参数：FDK 锥形束参数 + 输出网格
+        recon_group = QGroupBox("重建参数（锥形束 FDK）")
+        recon_layout = QVBoxLayout()
 
-        param_group = QGroupBox("重建参数")
-        param_layout = QVBoxLayout()
-        self.recon_thresh = self._spin(-1000, 3000, 200, " HU", 10.0, 0)
-        param_layout.addWidget(QLabel("等值面 / 骨阈值:"))
-        param_layout.addWidget(self.recon_thresh)
+        self.fdk_kernel_combo = QComboBox()
+        self.fdk_kernel_combo.addItems(FDK_FILTER_KERNELS)
+        recon_layout.addWidget(QLabel("滤波核:"))
+        recon_layout.addWidget(self.fdk_kernel_combo)
+
+        self.fdk_scan_combo = QComboBox()
+        self.fdk_scan_combo.addItems(FDK_SCAN_MODES)
+        self.fdk_scan_combo.setCurrentText(FDK_SCAN_MODES[1])
+        recon_layout.addWidget(QLabel("扫描模式:"))
+        recon_layout.addWidget(self.fdk_scan_combo)
+
+        self.fdk_mar_check = QCheckBox("开启 MAR（金属伪影校正）")
+        recon_layout.addWidget(self.fdk_mar_check)
+
+        denoise_row = QHBoxLayout()
+        denoise_row.addWidget(QLabel("降噪后处理:"))
+        self.fdk_denoise_combo = QComboBox()
+        self.fdk_denoise_combo.addItems(FDK_POSTPROCESS_METHODS)
+        denoise_row.addWidget(self.fdk_denoise_combo, 1)
+        denoise_row.addWidget(QLabel("强度:"))
+        self.fdk_denoise_strength_spin = self._spin(0, 10, 1.0, "", 0.5, 1)
+        denoise_row.addWidget(self.fdk_denoise_strength_spin)
+        recon_layout.addLayout(denoise_row)
 
         self.recon_limit_spin = self._int_spin(16, 4096, 128, " 体素", 16)
-        param_layout.addWidget(QLabel("重建体素上限（可自行输入，实际不超过原始）:"))
-        param_layout.addWidget(self.recon_limit_spin)
+        recon_layout.addWidget(QLabel("重建体素上限（可自行输入，实际不超过原始）:"))
+        recon_layout.addWidget(self.recon_limit_spin)
 
         self.recon_shape_edit = QLineEdit("")
         self.recon_shape_edit.setPlaceholderText("X×Y×Z，留空=原始分辨率")
-        param_layout.addWidget(QLabel("输出分辨率 X×Y×Z（留空=原始）:"))
-        param_layout.addWidget(self.recon_shape_edit)
+        recon_layout.addWidget(QLabel("输出分辨率 X×Y×Z（留空=原始）:"))
+        recon_layout.addWidget(self.recon_shape_edit)
 
         self.recon_spacing_edit = QLineEdit("")
         self.recon_spacing_edit.setPlaceholderText("X×Y×Z mm，留空=原始间距")
-        param_layout.addWidget(QLabel("输出体素间距 X×Y×Z (mm，留空=原始):"))
-        param_layout.addWidget(self.recon_spacing_edit)
-        hint = QLabel("提示：分辨率 × 间距共同决定重建视场。")
-        hint.setStyleSheet("color: #888;")
-        param_layout.addWidget(hint)
+        recon_layout.addWidget(QLabel("输出体素间距 X×Y×Z (mm，留空=原始):"))
+        recon_layout.addWidget(self.recon_spacing_edit)
+        grid_hint = QLabel("提示：分辨率 × 间距共同决定重建视场。")
+        grid_hint.setStyleSheet("color: #888;")
+        recon_layout.addWidget(grid_hint)
+
+        fdk_button = QPushButton("执行 FDK 重建")
+        fdk_button.setStyleSheet("QPushButton { padding: 8px; font-weight: bold; }")
+        fdk_button.clicked.connect(self.run_fdk_reconstruct)
+        recon_layout.addWidget(fdk_button)
+        recon_group.setLayout(recon_layout)
+        layout.addWidget(recon_group)
+
+        # 2) 三维渲染参数：渲染方式、表面提取、窗宽窗位
+        render_group = QGroupBox("三维渲染参数")
+        render_layout = QVBoxLayout()
+
+        self.recon_method = QComboBox()
+        self.recon_method.addItems([
+            "体渲染 (Volume)",
+            "面绘制 (Marching Cubes)",
+            "体绘制 (MIP)",
+        ])
+        render_layout.addWidget(QLabel("渲染方式:"))
+        render_layout.addWidget(self.recon_method)
+
+        self.recon_thresh = self._spin(-1000, 3000, 200, " HU", 10.0, 0)
+        render_layout.addWidget(QLabel("等值面 / 骨阈值:"))
+        render_layout.addWidget(self.recon_thresh)
+
+        window_group = QGroupBox("窗宽 / 窗位（作用于三视图、斜切面与三维体渲染）")
+        window_layout = QVBoxLayout()
+        self.window_preset_combo = QComboBox()
+        self.window_preset_combo.addItems(["组织窗", "骨窗", "肺窗", "自定义"])
+        self.window_preset_combo.setCurrentText("组织窗")
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel("窗口选择"))
+        preset_row.addWidget(self.window_preset_combo, 1)
+        window_layout.addLayout(preset_row)
+        self.mpr_window_spin = QSlider(Qt.Orientation.Horizontal)
+        self.mpr_window_spin.setRange(10, 4000)
+        self.mpr_window_spin.setValue(400)
+        self.mpr_window_label = QLabel("窗宽: 400 HU")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("窗宽"))
+        row.addWidget(self.mpr_window_spin, 1)
+        row.addWidget(self.mpr_window_label)
+        window_layout.addLayout(row)
+
+        self.mpr_level_spin = QSlider(Qt.Orientation.Horizontal)
+        self.mpr_level_spin.setRange(-1000, 3000)
+        self.mpr_level_spin.setValue(40)
+        self.mpr_level_label = QLabel("窗位: 40 HU")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("窗位"))
+        row.addWidget(self.mpr_level_spin, 1)
+        row.addWidget(self.mpr_level_label)
+        window_layout.addLayout(row)
+        window_group.setLayout(window_layout)
+        render_layout.addWidget(window_group)
 
         self.smooth_check = QCheckBox("启用表面平滑")
         self.smooth_check.setChecked(True)
-        param_layout.addWidget(self.smooth_check)
+        render_layout.addWidget(self.smooth_check)
         self.recon_solid_check = QCheckBox("闭合内部空腔（推荐骨骼 / 颅骨）")
         self.recon_solid_check.setChecked(True)
         self.recon_solid_check.setToolTip(
             "填充封闭的骨内空腔后再做高斯平滑，得到连续的单层外表面，"
             "避免颅骨薄壳的内外表面交错产生条纹。")
-        param_layout.addWidget(self.recon_solid_check)
-        param_group.setLayout(param_layout)
-        layout.addWidget(param_group)
+        render_layout.addWidget(self.recon_solid_check)
 
-        btn_recon = QPushButton("执行三维重建")
+        btn_recon = QPushButton("执行三维渲染")
         btn_recon.setStyleSheet("QPushButton { padding: 10px; font-weight: bold; }")
         btn_recon.clicked.connect(self.run_3d_recon)
-        layout.addWidget(btn_recon)
+        render_layout.addWidget(btn_recon)
+        render_group.setLayout(render_layout)
+        layout.addWidget(render_group)
+
+        self.mpr_window_spin.valueChanged.connect(self._on_window_slider_changed)
+        self.mpr_level_spin.valueChanged.connect(self._on_window_slider_changed)
+        self.window_preset_combo.currentTextChanged.connect(
+            self._on_window_preset_changed)
 
         layout.addStretch()
         return widget
@@ -894,30 +972,6 @@ class MedSimMainWindow(QMainWindow):
             lambda _checked: self._update_slice_views(reset=True)
         )
         layout.addWidget(self.mpr_use_recon_check)
-
-        window_group = QGroupBox("窗宽 / 窗位（拖动滑块）")
-        window_layout = QVBoxLayout()
-        self.mpr_window_spin = QSlider(Qt.Orientation.Horizontal)
-        self.mpr_window_spin.setRange(10, 4000)
-        self.mpr_window_spin.setValue(400)
-        self.mpr_window_label = QLabel("窗宽: 400 HU")
-        row = QHBoxLayout()
-        row.addWidget(QLabel("窗宽"))
-        row.addWidget(self.mpr_window_spin, 1)
-        row.addWidget(self.mpr_window_label)
-        window_layout.addLayout(row)
-
-        self.mpr_level_spin = QSlider(Qt.Orientation.Horizontal)
-        self.mpr_level_spin.setRange(-1000, 3000)
-        self.mpr_level_spin.setValue(40)
-        self.mpr_level_label = QLabel("窗位: 40 HU")
-        row = QHBoxLayout()
-        row.addWidget(QLabel("窗位"))
-        row.addWidget(self.mpr_level_spin, 1)
-        row.addWidget(self.mpr_level_label)
-        window_layout.addLayout(row)
-        window_group.setLayout(window_layout)
-        layout.addWidget(window_group)
 
         oblique_group = QGroupBox("任意角度斜切面")
         oblique_layout = QVBoxLayout()
@@ -996,8 +1050,6 @@ class MedSimMainWindow(QMainWindow):
         for spin in (self.mpr_axial_spin, self.mpr_coronal_spin,
                      self.mpr_sagittal_spin):
             spin.valueChanged.connect(self._on_mpr_spin_changed)
-        self.mpr_window_spin.valueChanged.connect(self._apply_mpr_window)
-        self.mpr_level_spin.valueChanged.connect(self._apply_mpr_window)
         for slider in (self.oblique_rx_slider, self.oblique_ry_slider,
                        self.oblique_rz_slider):
             slider.valueChanged.connect(self._on_angle_sliders_changed)
@@ -1065,6 +1117,44 @@ class MedSimMainWindow(QMainWindow):
                                self.mpr_coronal_spin.value(),
                                self.mpr_sagittal_spin.value())
 
+    def _window_presets(self):
+        return {
+            "组织窗": (40, 400),
+            "骨窗": (500, 2000),
+            "肺窗": (-600, 1500),
+        }
+
+    def _sync_window_preset(self):
+        if not hasattr(self, "window_preset_combo"):
+            return
+        center = int(self.mpr_level_spin.value())
+        width = int(self.mpr_window_spin.value())
+        matched = "自定义"
+        for name, (preset_center, preset_width) in self._window_presets().items():
+            if center == preset_center and width == preset_width:
+                matched = name
+                break
+        if self.window_preset_combo.currentText() != matched:
+            self.window_preset_combo.blockSignals(True)
+            self.window_preset_combo.setCurrentText(matched)
+            self.window_preset_combo.blockSignals(False)
+
+    def _on_window_slider_changed(self, *_):
+        self._sync_window_preset()
+        self._apply_mpr_window()
+
+    def _on_window_preset_changed(self, text):
+        presets = self._window_presets()
+        if text not in presets:
+            return
+        center, width = presets[text]
+        for slider, value in ((self.mpr_level_spin, center),
+                              (self.mpr_window_spin, width)):
+            slider.blockSignals(True)
+            slider.setValue(int(value))
+            slider.blockSignals(False)
+        self._apply_mpr_window()
+
     def _apply_mpr_window(self, *_):
         if not hasattr(self, "mpr_window_spin"):
             return
@@ -1078,6 +1168,8 @@ class MedSimMainWindow(QMainWindow):
         if hasattr(self, "oblique_views"):
             for view in self.oblique_views:
                 view.set_window(center, width)
+        if (hasattr(self, "view_3d") and self.view_3d.volume is not None):
+            self.view_3d.set_volume_window(center, width)
         self._update_oblique()
 
     def _on_oblique_angles_changed(self, rx, ry, rz):
@@ -1097,6 +1189,8 @@ class MedSimMainWindow(QMainWindow):
 
     def _update_oblique(self, *_):
         if not hasattr(self, "oblique_views"):
+            return
+        if not hasattr(self, "oblique_rx_slider"):
             return
         volume, spacing, _ = self._mpr_volume()
         if volume is None:
@@ -1852,6 +1946,49 @@ class MedSimMainWindow(QMainWindow):
         )
 
     # ---------------------------- 三维重建 ----------------------------
+    def _fdk_config(self):
+        """从界面收集 FDK 参数；当前只保存，不执行算法。"""
+        shape, spacing = self._recon_target_grid()
+        scan_mode = self.fdk_scan_combo.currentText()
+        mar_enabled = bool(self.fdk_mar_check.isChecked())
+        return FDKConfig(
+            filter_kernel=self.fdk_kernel_combo.currentText(),
+            scan_mode=scan_mode,
+            short_scan=scan_mode.startswith("短"),
+            mar_enabled=mar_enabled,
+            mar_method=(FDK_MAR_METHODS[1] if mar_enabled
+                        else FDK_MAR_METHODS[0]),
+            postprocess=self.fdk_denoise_combo.currentText(),
+            postprocess_strength=float(self.fdk_denoise_strength_spin.value()),
+            window_center=float(self.mpr_level_spin.value()),
+            window_width=max(float(self.mpr_window_spin.value()), 1.0),
+            output_shape=shape,
+            output_spacing=spacing,
+            extra={"voxel_limit": int(self.recon_limit_spin.value())},
+        )
+
+    def run_fdk_reconstruct(self):
+        """FDK 锥形束重建入口。"""
+        try:
+            config = self._fdk_config()
+        except Exception as exc:
+            self._error("FDK 参数错误：%s" % exc)
+            return
+        try:
+            result = fdk_reconstruct(None, None, config)
+        except NotImplementedError as exc:
+            self.status_bar.showMessage("FDK 重建暂不可用：%s" % exc, 12000)
+            self._add_layer("FDK重建")
+            return
+        except Exception as exc:
+            self._error("FDK 重建失败：%s" % exc)
+            return
+        self.status_bar.showMessage(
+            "FDK 重建接口返回：%s；滤波核 %s，%s，MAR=%s，后处理=%s"
+            % (type(result).__name__, config.filter_kernel,
+               config.scan_mode, "开" if config.mar_enabled else "关",
+               config.postprocess), 12000)
+
     def run_3d_recon(self):
         try:
             volume, spacing, recon_limit = self._prepare_recon_volume()
@@ -1867,7 +2004,31 @@ class MedSimMainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         QApplication.processEvents()
         try:
-            if "MIP" in self.recon_method.currentText():
+            method = self.recon_method.currentText()
+            if "Volume" in method:
+                self.recon_mesh = None
+                self.view_3d.set_volume(
+                    volume, spacing,
+                    float(self.mpr_level_spin.value()),
+                    max(float(self.mpr_window_spin.value()), 1.0),
+                )
+                self.progress_bar.setValue(100)
+                self.progress_bar.setVisible(False)
+                QApplication.restoreOverrideCursor()
+                self.central_tabs.setCurrentIndex(0)
+                if (hasattr(self, "mpr_use_recon_check")
+                        and self.mpr_use_recon_check.isChecked()):
+                    self._update_slice_views(reset=True)
+                self._add_layer("三维体渲染")
+                self.status_bar.showMessage(
+                    "三维体渲染完成：包含软组织与骨组织；"
+                    "窗口选择 %s，窗宽 %d HU，窗位 %d HU"
+                    % (self.window_preset_combo.currentText(),
+                       self.mpr_window_spin.value(),
+                       self.mpr_level_spin.value())
+                )
+                return
+            if "MIP" in method:
                 self._show_mip(volume)
                 self.progress_bar.setValue(100)
                 self.progress_bar.setVisible(False)
@@ -1984,7 +2145,7 @@ class MedSimMainWindow(QMainWindow):
 
     def reset_3d_view(self):
         self.central_tabs.setCurrentIndex(0)
-        if self.view_3d.mesh is not None:
+        if self.view_3d.mesh is not None or self.view_3d.volume is not None:
             self.view_3d.azimuth = 30.0
             self.view_3d.elevation = 15.0
             self.view_3d.zoom = 1.0
@@ -2070,6 +2231,11 @@ class MedSimMainWindow(QMainWindow):
             "recon_shape": self.recon_shape_edit.text(),
             "recon_spacing": self.recon_spacing_edit.text(),
             "recon_solid": self.recon_solid_check.isChecked(),
+            "fdk_kernel": self.fdk_kernel_combo.currentText(),
+            "fdk_scan": self.fdk_scan_combo.currentText(),
+            "fdk_mar": self.fdk_mar_check.isChecked(),
+            "fdk_denoise": self.fdk_denoise_combo.currentText(),
+            "fdk_denoise_strength": self.fdk_denoise_strength_spin.value(),
             "mpr_window": self.mpr_window_spin.value(),
             "mpr_level": self.mpr_level_spin.value(),
             "oblique_rx": self.oblique_rx_slider.value(),
@@ -2112,6 +2278,7 @@ class MedSimMainWindow(QMainWindow):
             (self.thresh_min, "seg_threshold", float),
             (self.recon_thresh, "recon_threshold", float),
             (self.recon_limit_spin, "recon_limit", int),
+            (self.fdk_denoise_strength_spin, "fdk_denoise_strength", float),
             (self.mpr_window_spin, "mpr_window", int),
             (self.mpr_level_spin, "mpr_level", int),
             (self.oblique_rx_slider, "oblique_rx", int),
@@ -2128,6 +2295,9 @@ class MedSimMainWindow(QMainWindow):
             (self.seg_mode_combo, "seg_mode"),
             (self.seg_method_combo, "seg_method"),
             (self.recon_method, "recon_method"),
+            (self.fdk_kernel_combo, "fdk_kernel"),
+            (self.fdk_scan_combo, "fdk_scan"),
+            (self.fdk_denoise_combo, "fdk_denoise"),
         )
         for widget, key in combos:
             if key in params:
@@ -2154,6 +2324,8 @@ class MedSimMainWindow(QMainWindow):
             self.smooth_check.setChecked(bool(params["smooth"]))
         if "recon_solid" in params:
             self.recon_solid_check.setChecked(bool(params["recon_solid"]))
+        if "fdk_mar" in params:
+            self.fdk_mar_check.setChecked(bool(params["fdk_mar"]))
         if "drr_auto_spacing" in params:
             self.drr_auto_spacing_check.setChecked(bool(params["drr_auto_spacing"]))
 

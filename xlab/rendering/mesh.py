@@ -196,6 +196,10 @@ class VtkMeshRenderer:
             pass
         self.render_window.AddRenderer(self.renderer)
         self.actor = None
+        self.volume_actor = None
+        self.volume_image = None
+        self.volume_property = None
+        self.volume_window = (40.0, 400.0)
         self.center = np.zeros(3, dtype=np.float64)
         self.radius = 1.0
         self._ssao = None
@@ -242,6 +246,9 @@ class VtkMeshRenderer:
             pass
 
     def set_mesh(self, verts, faces, normals):
+        self.volume_actor = None
+        self.volume_image = None
+        self.volume_property = None
         verts = np.ascontiguousarray(verts, dtype=np.float32)
         faces = np.ascontiguousarray(faces, dtype=np.int64)
 
@@ -298,6 +305,11 @@ class VtkMeshRenderer:
             pass
 
         self.renderer.RemoveAllViewProps()
+        if self._ssao is not None:
+            try:
+                self.renderer.SetPass(self._ssao)
+            except Exception:
+                pass
         self.renderer.AddActor(actor)
         self.actor = actor
 
@@ -317,9 +329,148 @@ class VtkMeshRenderer:
             except Exception:
                 pass
 
+
+    @staticmethod
+    def _volume_transfer(window_center=40.0, window_width=400.0):
+        """组织 + 骨骼的体渲染传递函数。
+
+        颜色只区分空气/软组织/骨；透明度受窗宽窗位影响，使组织窗、骨窗、
+        肺窗在三维体渲染中也有不同表现。空气完全透明。
+        """
+        color = vtk.vtkColorTransferFunction()
+        for hu, rgb in (
+            (-1000, (0.010, 0.010, 0.015)),
+            (-500, (0.070, 0.035, 0.025)),
+            (-200, (0.30, 0.13, 0.09)),
+            (0, (0.62, 0.30, 0.23)),
+            (100, (0.75, 0.42, 0.32)),
+            (300, (0.88, 0.65, 0.52)),
+            (700, (0.97, 0.82, 0.68)),
+            (1000, (1.0, 0.93, 0.83)),
+            (1600, (1.0, 0.98, 0.93)),
+        ):
+            color.AddRGBPoint(hu, *rgb)
+
+        center = float(window_center)
+        width = max(float(window_width), 1.0)
+        low = center - width / 2.0
+        high = center + width / 2.0
+        # 固定组织/骨透明度；组织窗、肺窗再适当增强窗口内软组织。
+        points = {
+            -1000: 0.0, -600: 0.0, -300: 0.003,
+            -100: 0.018, 0: 0.035, 100: 0.06,
+            300: 0.14, 500: 0.32, 800: 0.68,
+            1000: 0.85, 1600: 0.95,
+        }
+        if high <= 600.0:
+            points[float(high)] = max(points.get(float(high), 0.0), 0.12)
+        opacity = vtk.vtkPiecewiseFunction()
+        for hu in sorted(points):
+            opacity.AddPoint(float(hu), float(points[hu]))
+        return color, opacity
+
+    def set_volume(self, volume, spacing, window_center=40.0, window_width=400.0):
+        """设置 CT 体渲染（包含软组织和骨组织）。"""
+        vol = np.ascontiguousarray(volume, dtype=np.float32)
+        if vol.ndim != 3:
+            raise ValueError("体渲染需要三维体数据")
+        nz, ny, nx = vol.shape
+        dz, dy, dx = (float(v) for v in spacing)
+        image = vtk.vtkImageData()
+        image.SetDimensions(nx, ny, nz)
+        image.SetSpacing(dx, dy, dz)
+        image.SetOrigin(-(nx - 1) * dx / 2.0,
+                        -(ny - 1) * dy / 2.0,
+                        -(nz - 1) * dz / 2.0)
+        scalars = numpy_to_vtk(vol.ravel(order="C"), deep=True,
+                               array_type=vtk.VTK_FLOAT)
+        image.GetPointData().SetScalars(scalars)
+
+        mapper = None
+        try:
+            mapper = vtk.vtkSmartVolumeMapper()
+            mapper.SetInputData(image)
+            try:
+                mapper.SetBlendModeToComposite()
+            except Exception:
+                pass
+            try:
+                mapper.SetSampleDistance(0.35)
+                mapper.SetAutoAdjustSampleDistances(0)
+            except Exception:
+                pass
+        except Exception:
+            mapper = None
+        if mapper is None:
+            mapper = vtk.vtkFixedPointVolumeRayCastMapper()
+            mapper.SetInputData(image)
+
+        color, opacity = self._volume_transfer(window_center, window_width)
+        prop = vtk.vtkVolumeProperty()
+        prop.SetColor(color)
+        prop.SetScalarOpacity(opacity)
+        prop.SetInterpolationTypeToLinear()
+        prop.ShadeOn()
+        prop.SetAmbient(0.22)
+        prop.SetDiffuse(0.78)
+        prop.SetSpecular(0.18)
+        prop.SetSpecularPower(20.0)
+        try:
+            prop.SetScalarOpacityUnitDistance(0.8)
+        except Exception:
+            pass
+        self.volume_property = prop
+
+        volume_actor = vtk.vtkVolume()
+        volume_actor.SetMapper(mapper)
+        volume_actor.SetProperty(prop)
+
+        self.renderer.RemoveAllViewProps()
+        # SSAO 对体渲染会产生过暗/条纹，体渲染时暂时关闭。
+        try:
+            self.renderer.SetPass(None)
+        except Exception:
+            pass
+        self.renderer.AddVolume(volume_actor)
+        self.actor = None
+        self.volume_actor = volume_actor
+        self.volume_image = image
+        self.volume_window = (float(window_center), float(window_width))
+
+        bounds = np.asarray(image.GetBounds(), dtype=np.float64)
+        self.center = np.array([
+            (bounds[0] + bounds[1]) / 2.0,
+            (bounds[2] + bounds[3]) / 2.0,
+            (bounds[4] + bounds[5]) / 2.0,
+        ])
+        self.radius = max(bounds[1] - bounds[0],
+                          bounds[3] - bounds[2],
+                          bounds[5] - bounds[4]) / 2.0
+        if self.radius <= 0:
+            self.radius = 1.0
+        if self._ssao is not None:
+            try:
+                self._ssao.SetRadius(self.radius * 0.08)
+            except Exception:
+                pass
+
+    def set_volume_window(self, window_center, window_width):
+        """更新体渲染的窗宽窗位透明度传递函数。"""
+        self.volume_window = (float(window_center), float(window_width))
+        if self.volume_property is not None:
+            try:
+                _, opacity = self._volume_transfer(window_center, window_width)
+                self.volume_property.SetScalarOpacity(opacity)
+            except Exception:
+                pass
+
+
     def clear(self):
         self.renderer.RemoveAllViewProps()
         self.actor = None
+        self.volume_actor = None
+        self.volume_image = None
+        self.volume_property = None
 
     def _update_lights(self, azimuth_deg, elevation_deg):
         if self._fill_light is None or self._rim_light is None:

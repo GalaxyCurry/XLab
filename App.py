@@ -20,6 +20,7 @@
 """
 
 from xlab.accel import accelerator
+from xlab.cbct import *
 from xlab.constants import *
 from xlab.constants import _SHEPP_LOGAN_3D
 from xlab.drr import *

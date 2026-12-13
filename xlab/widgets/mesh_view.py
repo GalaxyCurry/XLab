@@ -20,6 +20,8 @@ class MeshGraphicsView(QGraphicsView):
         self.setBackgroundBrush(QBrush(QColor(12, 16, 22)))
         self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         self.mesh = None
+        self.volume = None
+        self.volume_window = (40.0, 400.0)
         self.azimuth = 30.0
         self.elevation = 15.0
         self.zoom = 1.0
@@ -32,13 +34,14 @@ class MeshGraphicsView(QGraphicsView):
                 self._vtk_renderer = None
         self._show_placeholder()
 
-    def _show_placeholder(self):
-        placeholder = QGraphicsSimpleTextItem("三维视图就绪（执行三维重建后显示模型）")
+    def _show_placeholder(self, message="三维视图就绪（执行三维重建后显示模型）"):
+        placeholder = QGraphicsSimpleTextItem(message)
         placeholder.setBrush(QBrush(QColor(150, 160, 172)))
         placeholder.setPos(16, 16)
         self.scene().addItem(placeholder)
 
     def set_mesh(self, verts, faces, normals):
+        self.volume = None
         self.full_mesh = (np.asarray(verts, dtype=np.float32),
                           np.asarray(faces, dtype=np.int32),
                           np.asarray(normals, dtype=np.float32))
@@ -51,9 +54,36 @@ class MeshGraphicsView(QGraphicsView):
         self.azimuth, self.elevation, self.zoom = 30.0, 15.0, 1.0
         self.render()
 
+    def set_volume(self, volume, spacing, window_center=40.0, window_width=400.0):
+        """显示包含软组织和骨组织的 CT 体渲染。"""
+        self.mesh = None
+        self.full_mesh = None
+        self.volume = (np.asarray(volume), tuple(float(v) for v in spacing))
+        self.volume_window = (float(window_center), float(window_width))
+        if self._vtk_renderer is not None:
+            try:
+                self._vtk_renderer.set_volume(
+                    volume, spacing, window_center, window_width)
+            except Exception:
+                self._vtk_renderer = None
+        self.azimuth, self.elevation, self.zoom = 30.0, 15.0, 1.0
+        self.render()
+
+    def set_volume_window(self, window_center, window_width):
+        self.volume_window = (float(window_center), float(window_width))
+        if self.volume is not None:
+            if self._vtk_renderer is not None:
+                try:
+                    self._vtk_renderer.set_volume_window(
+                        window_center, window_width)
+                except Exception:
+                    pass
+            self.render()
+
     def clear_mesh(self):
         self.mesh = None
         self.full_mesh = None
+        self.volume = None
         if self._vtk_renderer is not None:
             try:
                 self._vtk_renderer.clear()
@@ -63,7 +93,7 @@ class MeshGraphicsView(QGraphicsView):
         self._show_placeholder()
 
     def render(self, fast=False):
-        if self.mesh is None:
+        if self.mesh is None and self.volume is None:
             return
         width = max(64, self.viewport().width() or 640)
         height = max(64, self.viewport().height() or 640)
@@ -79,6 +109,10 @@ class MeshGraphicsView(QGraphicsView):
                 self._vtk_renderer = None
 
         if image is None:
+            if self.mesh is None:
+                self.scene().clear()
+                self._show_placeholder("当前环境不支持 VTK 体渲染")
+                return
             if fast:
                 width //= 2
                 height //= 2
@@ -101,7 +135,8 @@ class MeshGraphicsView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._last_pos is not None and self.mesh is not None:
+        if (self._last_pos is not None
+                and (self.mesh is not None or self.volume is not None)):
             point = event.position().toPoint()
             dx = point.x() - self._last_pos.x()
             dy = point.y() - self._last_pos.y()
@@ -121,7 +156,7 @@ class MeshGraphicsView(QGraphicsView):
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event):
-        if self.mesh is not None:
+        if self.mesh is not None or self.volume is not None:
             factor = 1.1 if event.angleDelta().y() > 0 else 1.0 / 1.1
             self.zoom = float(np.clip(self.zoom * factor, 0.3, 5.0))
             self.render(fast=True)
