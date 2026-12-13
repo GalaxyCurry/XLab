@@ -1,0 +1,11 @@
+# 运行 App.py 所需的依赖（xlab 环境已安装）
+PySide6>=6.6
+numpy>=1.26
+scipy>=1.11
+scikit-image>=0.22
+pydicom>=2.4
+nibabel>=5.0
+spekpy>=2.5
+
+# 可选：VTK 用于三维网格的离屏渲染；未安装时自动回退到软件渲染
+vtk>=9.2
