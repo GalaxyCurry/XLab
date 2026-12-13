@@ -38,6 +38,75 @@ D:\Anaconda\envs\xlab\python.exe -m pip install -r requirements.txt
 未导入数据时，点击“生成 DRR / 骨骼分割 / 三维重建”会自动生成演示体模，
 因此程序开箱即可跑通完整流程。
 
+## 代码结构
+
+`App.py` 现在只是入口和向后兼容门面；实际代码按模块拆分：
+
+```text
+xlab/
+├── deps.py            可选依赖检测（scipy/skimage/pydicom/nibabel/spekpy/VTK）
+├── constants.py       HU 常量、标准 Shepp-Logan 参数
+├── accel.py           C/C++ 动态库加速后端注册表
+├── utils.py           旋转、斜切、重采样、图像工具
+├── phantom.py         数字体模生成
+├── fileio.py          DICOM/NIfTI 读取，PNG/STL/NIfTI/DICOM 导出
+├── drr.py             DRR 投影、探测器姿态、批量角度序列
+├── spectrum.py        能谱、附加滤过、能谱 DRR
+├── segmentation.py    Otsu/区域生长/形态学后处理
+├── reconstruction.py  Marching Cubes
+├── plotting.py        能谱曲线绘制
+├── threads.py         Qt 后台算法线程
+├── rendering/
+│   ├── slice_image.py 切面图像合成
+│   ├── mesh.py        三维软件渲染 + VTK 离屏渲染
+│   └── carm.py        C 臂几何渲染
+├── widgets/
+│   ├── slice_view.py  正交三视图
+│   ├── oblique_view.py 斜切视图
+│   ├── measure_view.py 二维测量视图
+│   ├── mesh_view.py   三维网格视图
+│   └── carm_view.py   C 臂面板
+└── ui/
+    ├── main_window.py 主窗口
+    └── main.py        QApplication 入口
+```
+
+原来的 `import App`、`python App.py`、`App.build_demo_volume(...)` 等
+用法继续可用；新代码建议直接从 `xlab.*` 模块导入。
+
+安装为可编辑包（可选）：
+
+```bash
+pip install -e .
+pip install -e ".[vtk]"   # 需要三维 VTK 渲染时
+xlab                       # 通过 pyproject 入口启动
+```
+
+## C/C++ 动态库加速
+
+算法模块已经预留统一入口：
+
+- `xlab.drr.drr_project`
+- `xlab.reconstruction.marching_cubes_mesh`
+- `xlab.utils.resample_volume`
+
+默认调用纯 Python 实现。后续可以用 `ctypes` 包装 C++ 动态库并注册同名函数：
+
+```python
+from xlab.accel import accelerator
+
+accelerator.load_library("xlab_native.dll")   # 或设置 XLAB_NATIVE_LIB
+
+def drr_wrapper(volume, spacing, **kwargs):
+    # 在这里把 numpy 数组转成 C++ 指针、调用动态库、再转回 numpy
+    ...
+
+accelerator.register("drr_project", drr_wrapper)
+```
+
+注册后，原有 UI 和算法调用不需要改参数；没有注册时自动回退 Python 实现。
+需要临时绕过原生实现时，可给这三个函数传 `use_native=False`。
+
 ## 说明
 
 - 体数据约定为 `(z, y, x)`，DRR 为沿 `y` 方向的射线积分，显示为线积分图（骨亮）。
