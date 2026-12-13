@@ -20,8 +20,8 @@ import sys
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
-    QAction, QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap,
-    QPolygonF,
+    QAction, QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath,
+    QPen, QPixmap, QPolygonF,
 )
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDockWidget, QDoubleSpinBox, QFileDialog,
@@ -103,6 +103,27 @@ _SHEPP_LOGAN_3D = (
 
 
 # ============================ 通用数值工具 ============================
+def apply_dither(image, strength=2):
+    """对 QImage 做 4×4 Bayer 抖动，打散 8 位色渐变条带。"""
+    rgb_image = image.convertToFormat(QImage.Format.Format_RGB888)
+    width, height = rgb_image.width(), rgb_image.height()
+    if width <= 0 or height <= 0:
+        return image
+    ptr = rgb_image.bits()
+    array = np.frombuffer(ptr, dtype=np.uint8).reshape(
+        height, rgb_image.bytesPerLine()
+    )[:, :width * 3].reshape(height, width, 3).astype(np.int16)
+    bayer = np.array([[0, 8, 2, 10], [12, 4, 14, 6],
+                      [3, 11, 1, 9], [15, 7, 13, 5]], dtype=np.int16)
+    pattern = np.tile(bayer, (height // 4 + 1, width // 4 + 1))[:height, :width]
+    shift = max(int(strength), 1)
+    array = np.clip(array + ((pattern - 8) // shift)[:, :, None],
+                    0, 255).astype(np.uint8)
+    contiguous = np.ascontiguousarray(array)
+    return QImage(contiguous.data, width, height, 3 * width,
+                  QImage.Format.Format_RGB888).copy()
+
+
 def normalize_to_u8(array):
     """把任意浮点图像线性归一化到 uint8（0-255）。"""
     arr = np.asarray(array, dtype=np.float32)
@@ -267,96 +288,169 @@ def resample_volume(volume, spacing, target_shape=None, target_spacing=None):
 
 
 # ============================ 数字体模 ============================
-def build_shepp_logan_volume(shape=(128, 128, 128), fov_mm=200.0):
-    """生成三维 Shepp-Logan 体模并映射为 CT 值（HU）。"""
+_PHANTOM_DEFAULTS = {
+    "diameter_x_mm": 160.0,   # 左右径
+    "diameter_y_mm": 140.0,   # 前后径
+    "height_mm": 180.0,       # 头脚高度
+    "rotation_deg": 0.0,      # 绕 z 轴旋转
+    "feature_mm": 30.0,       # 内部结构/插入物/股骨头尺寸
+    "bone_hu": HU_BONE,
+    "soft_hu": HU_SOFT,
+}
+
+
+def _phantom_settings(params=None, fov_mm=200.0, diameter_mm=None):
+    settings = dict(_PHANTOM_DEFAULTS)
+    if diameter_mm is not None:
+        settings["diameter_x_mm"] = float(diameter_mm)
+        settings["diameter_y_mm"] = float(diameter_mm)
+        settings["height_mm"] = float(fov_mm)
+    if params:
+        for key, value in params.items():
+            if key in settings and value is not None:
+                settings[key] = float(value)
+    settings["diameter_x_mm"] = max(float(settings["diameter_x_mm"]), 2.0)
+    settings["diameter_y_mm"] = max(float(settings["diameter_y_mm"]), 2.0)
+    settings["height_mm"] = max(float(settings["height_mm"]), 2.0)
+    settings["feature_mm"] = max(float(settings["feature_mm"]), 1.0)
+    return settings
+
+
+def build_shepp_logan_volume(shape=(128, 128, 128), fov_mm=200.0, params=None):
+    """生成三维 Shepp-Logan 体模并映射为 CT 值（HU）。
+
+    params 可自定义 X/Y 径、高度、旋转角、内部结构尺寸以及骨/软组织 HU。
+    未给 params 时沿用标准比例（头部 X 径 0.69·FOV、Y 径 0.92·FOV、高 0.90·FOV）。
+    """
     nz, ny, nx = shape
-    zz, yy, xx = np.meshgrid(
-        np.linspace(-1.0, 1.0, nz),
-        np.linspace(-1.0, 1.0, ny),
-        np.linspace(-1.0, 1.0, nx),
-        indexing="ij",
-    )
+    if params is None:
+        settings = _phantom_settings(params=None, fov_mm=fov_mm)
+        diameter_x = 0.69 * float(fov_mm)
+        diameter_y = 0.92 * float(fov_mm)
+        height = 0.90 * float(fov_mm)
+        rotation_deg = 0.0
+    else:
+        settings = _phantom_settings(params, fov_mm=fov_mm)
+        diameter_x = settings["diameter_x_mm"]
+        diameter_y = settings["diameter_y_mm"]
+        height = settings["height_mm"]
+        rotation_deg = settings["rotation_deg"]
+    bone_hu = settings["bone_hu"]
+    soft_hu = settings["soft_hu"]
 
-    total = np.zeros(shape, dtype=np.float32)
-    for amp, a, b, c, x0, y0, z0, alpha in _SHEPP_LOGAN_3D:
-        ca = np.cos(np.deg2rad(alpha))
-        sa = np.sin(np.deg2rad(alpha))
-        xr = ca * (xx - x0) + sa * (yy - y0)
-        yr = -sa * (xx - x0) + ca * (yy - y0)
-        inside = ((xr / a) ** 2 + (yr / b) ** 2 + ((zz - z0) / c) ** 2) <= 1.0
-        total += amp * inside.astype(np.float32)
-
-    _, a, b, c, _, _, _, _ = _SHEPP_LOGAN_3D[0]
-    head = ((xx / a) ** 2 + (yy / b) ** 2 + (zz / c) ** 2) <= 1.0
-
-    hu = np.full(shape, HU_AIR, dtype=np.float32)
-    hu[head] = HU_SOFT                 # 脑组织 / 软组织
-    hu[head & (total < 0.06)] = HU_CSF  # 脑室
-    hu[head & (total >= 0.55)] = HU_BONE  # 颅骨
-    spacing = (fov_mm / nz, fov_mm / ny, fov_mm / nx)
-    return hu, spacing
-
-
-def build_demo_volume(kind="shepp", shape=(128, 128, 128), fov_mm=200.0,
-                      diameter_mm=160.0):
-    """根据界面选择的模体类型生成 CT 体数据。"""
-    if "Shepp" in kind:
-        return build_shepp_logan_volume(shape, fov_mm)
-
-    nz, ny, nx = shape
     zz, yy, xx = np.meshgrid(
         np.linspace(-fov_mm / 2.0, fov_mm / 2.0, nz),
         np.linspace(-fov_mm / 2.0, fov_mm / 2.0, ny),
         np.linspace(-fov_mm / 2.0, fov_mm / 2.0, nx),
         indexing="ij",
     )
-    radius = np.hypot(xx, yy)
-    body = radius <= diameter_mm / 2.0
+    angle = np.deg2rad(rotation_deg)
+    xr = np.cos(angle) * xx + np.sin(angle) * yy
+    yr = -np.sin(angle) * xx + np.cos(angle) * yy
+
+    # 标准 Shepp-Logan 椭球相对头部 0.69/0.92/0.90 的比例，映射到用户直径
+    sx = (diameter_x / 2.0) / 0.69
+    sy = (diameter_y / 2.0) / 0.92
+    sz = (height / 2.0) / 0.90
+
+    total = np.zeros(shape, dtype=np.float32)
+    head = None
+    for index, (amp, a, b, c, x0, y0, z0, alpha) in enumerate(_SHEPP_LOGAN_3D):
+        ca = np.cos(np.deg2rad(alpha))
+        sa = np.sin(np.deg2rad(alpha))
+        xc = x0 * sx
+        yc = y0 * sy
+        x_rel = ca * (xr - xc) + sa * (yr - yc)
+        y_rel = -sa * (xr - xc) + ca * (yr - yc)
+        inside = ((x_rel / (a * sx)) ** 2
+                  + (y_rel / (b * sy)) ** 2
+                  + ((zz - z0 * sz) / (c * sz)) ** 2) <= 1.0
+        total += amp * inside.astype(np.float32)
+        if index == 0:
+            head = inside
+
+    hu = np.full(shape, HU_AIR, dtype=np.float32)
+    hu[head] = soft_hu
+    hu[head & (total < 0.06)] = HU_CSF
+    hu[head & (total >= 0.55)] = bone_hu
+    spacing = (fov_mm / nz, fov_mm / ny, fov_mm / nx)
+    return hu, spacing
+
+
+def build_demo_volume(kind="shepp", shape=(128, 128, 128), fov_mm=200.0,
+                      diameter_mm=None, params=None):
+    """根据界面选择的模体类型和自定义参数生成 CT 体数据。"""
+    if "Shepp" in kind:
+        return build_shepp_logan_volume(shape, fov_mm, params=params)
+
+    nz, ny, nx = shape
+    settings = _phantom_settings(params, fov_mm=fov_mm, diameter_mm=diameter_mm)
+    dxm, dym, dzm = (settings["diameter_x_mm"], settings["diameter_y_mm"],
+                     settings["height_mm"])
+    rotation = np.deg2rad(settings["rotation_deg"])
+    feature = settings["feature_mm"]
+    bone_hu = settings["bone_hu"]
+    soft_hu = settings["soft_hu"]
+
+    zz, yy, xx = np.meshgrid(
+        np.linspace(-fov_mm / 2.0, fov_mm / 2.0, nz),
+        np.linspace(-fov_mm / 2.0, fov_mm / 2.0, ny),
+        np.linspace(-fov_mm / 2.0, fov_mm / 2.0, nx),
+        indexing="ij",
+    )
+    xr = np.cos(rotation) * xx + np.sin(rotation) * yy
+    yr = -np.sin(rotation) * xx + np.cos(rotation) * yy
+    body = ((xr / (dxm / 2.0)) ** 2
+            + (yr / (dym / 2.0)) ** 2
+            + (zz / (dzm / 2.0)) ** 2) <= 1.0
     hu = np.full(shape, HU_AIR, dtype=np.float32)
 
     if "骨盆" in kind:
-        hu[body] = HU_SOFT
+        hu[body] = soft_hu
         # 两侧髂骨：大椭球
-        for cx in (-0.28, 0.28):
-            bone = (((xx - cx * diameter_mm) / (0.24 * diameter_mm)) ** 2
-                    + (yy / (0.20 * diameter_mm)) ** 2
-                    + (zz / (0.30 * fov_mm)) ** 2) <= 1.0
-            hu[bone] = HU_BONE
-        # 股骨头 + 股骨颈
-        for cx in (-0.18, 0.18):
-            head = (((xx - cx * diameter_mm) / (0.10 * diameter_mm)) ** 2
-                    + ((yy + 0.15 * diameter_mm) / (0.10 * diameter_mm)) ** 2
-                    + ((zz - 0.25 * fov_mm) / (0.12 * fov_mm)) ** 2) <= 1.0
-            hu[head] = HU_BONE * 0.9
+        for cx in (-0.28 * dxm, 0.28 * dxm):
+            bone = (((xr - cx) / (0.24 * dxm)) ** 2
+                    + (yr / (0.20 * dym)) ** 2
+                    + (zz / (0.30 * dzm)) ** 2) <= 1.0
+            hu[bone & body] = bone_hu
+        # 股骨头 + 股骨颈（尺寸由 feature_mm 控制）
+        for cx in (-0.18 * dxm, 0.18 * dxm):
+            head_radius = feature / 2.0
+            head = (((xr - cx) / head_radius) ** 2
+                    + ((yr + 0.15 * dym) / head_radius) ** 2
+                    + ((zz - 0.25 * dzm) / (1.2 * head_radius)) ** 2) <= 1.0
+            hu[head & body] = bone_hu * 0.9
         # 骶骨
-        sacrum = ((xx / (0.08 * diameter_mm)) ** 2
-                  + (yy / (0.10 * diameter_mm)) ** 2
-                  + ((zz + 0.10 * fov_mm) / (0.18 * fov_mm)) ** 2) <= 1.0
-        hu[sacrum] = HU_BONE * 0.85
+        sacrum = ((xr / (0.08 * dxm)) ** 2
+                  + (yr / (0.10 * dym)) ** 2
+                  + ((zz + 0.10 * dzm) / (0.18 * dzm)) ** 2) <= 1.0
+        hu[sacrum & body] = bone_hu * 0.85
     elif "Catphan" in kind:
         hu[body] = 0.0  # 水等效
-        # 6 个不同密度的插入柱
+        insert_radius = feature / 2.0
         for i, value in enumerate((-800, -200, 0, 100, 400, 900)):
             ang = 2.0 * np.pi * i / 6.0
-            cx = 0.28 * diameter_mm * np.cos(ang)
-            cy = 0.28 * diameter_mm * np.sin(ang)
-            insert = (((xx - cx) / (0.07 * diameter_mm)) ** 2
-                      + ((yy - cy) / (0.07 * diameter_mm)) ** 2
-                      + (zz / (0.25 * fov_mm)) ** 2) <= 1.0
+            cx = 0.28 * dxm * np.cos(ang)
+            cy = 0.28 * dym * np.sin(ang)
+            insert = (((xr - cx) / insert_radius) ** 2
+                      + ((yr - cy) / insert_radius) ** 2
+                      + (zz / (0.25 * dzm)) ** 2) <= 1.0
             hu[body & insert] = value
         # 中心线对模块
-        pairs = (((xx / (0.10 * diameter_mm)) ** 2
-                  + ((yy - 0.020 * diameter_mm) / (0.0025 * diameter_mm)) ** 2
-                  + (zz / (0.25 * fov_mm)) ** 2) <= 1.0)
-        hu[body & pairs] = HU_BONE
+        pair_radius = max(feature / 8.0, 1.0)
+        pairs = (((xr / (0.10 * dxm)) ** 2
+                  + ((yr - 0.020 * dym) / pair_radius) ** 2
+                  + (zz / (0.25 * dzm)) ** 2) <= 1.0)
+        hu[body & pairs] = bone_hu
     elif "均匀" in kind:
         hu[body] = 0.0
-        rod = (radius <= 0.07 * diameter_mm) & (np.abs(zz) <= 0.35 * fov_mm)
-        hu[body & rod] = 800.0
+        rod = (np.hypot(xr, yr) <= feature / 2.0) & (np.abs(zz) <= 0.35 * dzm)
+        hu[body & rod] = bone_hu * 0.8
     else:
         hu[body] = 0.0
-        core = (radius <= 0.08 * diameter_mm) & (np.abs(zz) <= 0.25 * fov_mm)
-        hu[body & core] = HU_BONE
+        core = ((np.hypot(xr, yr) <= feature / 2.0)
+                & (np.abs(zz) <= 0.25 * dzm))
+        hu[body & core] = bone_hu
 
     spacing = (fov_mm / nz, fov_mm / ny, fov_mm / nx)
     return hu, spacing
@@ -435,11 +529,38 @@ def hu_to_mu(hu, energy_kev=60.0):
     return density * mu_water
 
 
+def rotate_volume_physical(volume, spacing, rotation_world):
+    """把体数据绕几何中心按世界坐标旋转矩阵 rotation_world 旋转。
+
+    rotation_world 的轴顺序为 (x, y, z)，内部体数据为 (z, y, x)；使用物理
+    间距做仿射采样，各向异性体素也不会产生额外形变。
+    """
+    if not SCIPY_AVAILABLE:
+        raise RuntimeError("探测器旋转需要 scipy（pip install scipy）")
+    vol = np.asarray(volume, dtype=np.float32)
+    dz, dy, dx = (float(v) for v in spacing)
+    permutation = np.array([[0.0, 0.0, 1.0],
+                            [0.0, 1.0, 0.0],
+                            [1.0, 0.0, 0.0]])
+    rotation_array = permutation @ np.asarray(rotation_world, dtype=np.float64) @ permutation
+    scale = np.diag([dz, dy, dx])
+    inv_scale = np.diag([1.0 / dz, 1.0 / dy, 1.0 / dx])
+    matrix = inv_scale @ rotation_array.T @ scale
+    center = (np.array(vol.shape, dtype=np.float64) - 1.0) / 2.0
+    offset = center - matrix @ center
+    rotated = ndi.affine_transform(
+        vol, matrix, offset=offset, output_shape=vol.shape,
+        order=1, mode="constant", cval=0.0, prefilter=True,
+    )
+    return np.asarray(rotated, dtype=np.float32)
+
+
 def drr_project(volume, spacing, angle_deg=0.0, energy_kev=60.0, ssd_mm=1000.0,
                 sid_mm=1500.0, out_size=512, noise=0.0,
                 out_width=None, out_height=None, detector_pixel_mm=None,
-                offset_x_mm=0.0, offset_y_mm=0.0):
-    """平行束 DRR 投影，支持自定义输出分辨率、探测器像素间距与偏移。
+                offset_x_mm=0.0, offset_y_mm=0.0,
+                detector_rx=0.0, detector_ry=0.0, detector_rz=0.0):
+    """平行束 DRR 投影，支持自定义输出分辨率、探测器像素间距、偏移与姿态。
 
     返回 (线积分图像, (spacing_x, spacing_y))：数值越大表示射线穿过的衰减物质
     越多（骨为亮），与常规 DRR / X 光片的显示习惯一致；spacing 为探测器像素间距（mm）。
@@ -447,10 +568,11 @@ def drr_project(volume, spacing, angle_deg=0.0, energy_kev=60.0, ssd_mm=1000.0,
     探测器采样规则：
       - detector_pixel_mm 为空时，整幅投影铺满输出，像素间距由视场/分辨率反推；
       - 给出 detector_pixel_mm 时，按该间距在探测器平面上采样，并按 SID/SSD 放大；
-      - offset_x_mm / offset_y_mm 表示探测器中心相对中心射线的偏移（mm）。
+      - offset_x_mm / offset_y_mm 表示探测器中心相对中心射线的偏移（mm）；
+      - detector_rx / detector_ry / detector_rz 为探测器绕 X/Y/Z 轴的姿态角（度）。
 
     体数据方向约定为 (z, y, x)：z 为头脚方向，x 为左右方向，y 为前后方向。
-    机架绕 z 轴旋转 angle_deg，沿 y 方向积分得到 (z, x) 的投影图。
+    机架绕 z 轴旋转 angle_deg，再叠加探测器姿态，沿 y 方向积分得到 (z, x) 投影图。
     """
     vol = np.asarray(volume, dtype=np.float32)
     if vol.ndim != 3:
@@ -458,11 +580,20 @@ def drr_project(volume, spacing, angle_deg=0.0, energy_kev=60.0, ssd_mm=1000.0,
     dz, dy, dx = (float(v) for v in spacing)
 
     mu = hu_to_mu(vol, energy_kev)
-    if abs(angle_deg) > 1e-6:
+    rx, ry, rz = float(detector_rx), float(detector_ry), float(detector_rz)
+    if abs(rx) < 1e-6 and abs(ry) < 1e-6 and abs(rz) < 1e-6:
+        if abs(float(angle_deg)) > 1e-6:
+            if not SCIPY_AVAILABLE:
+                raise RuntimeError("旋转投影需要 scipy（pip install scipy）")
+            mu = ndi.rotate(mu, float(angle_deg), axes=(1, 2), reshape=False,
+                            order=1, mode="constant", cval=0.0)
+    elif (abs(float(angle_deg)) > 1e-6 or abs(rx) > 1e-6
+          or abs(ry) > 1e-6 or abs(rz) > 1e-6):
         if not SCIPY_AVAILABLE:
             raise RuntimeError("旋转投影需要 scipy（pip install scipy）")
-        mu = ndi.rotate(mu, float(angle_deg), axes=(1, 2), reshape=False,
-                        order=1, mode="constant", cval=0.0)
+        gantry = rotation_about_axis((0.0, 0.0, 1.0), float(angle_deg))
+        detector = rotation_from_euler((rx, ry, rz))
+        mu = rotate_volume_physical(mu, (dz, dy, dx), gantry @ detector)
 
     integral = mu.sum(axis=1) * dy  # 沿射线方向的衰减积分 ∫μ dl
     nz, nx = integral.shape
@@ -522,6 +653,46 @@ def drr_project(volume, spacing, angle_deg=0.0, energy_kev=60.0, ssd_mm=1000.0,
             (float(spacing_x), float(spacing_y)))
 
 
+_FILTER_SPECS = {
+    "Al": {"label": "铝", "spek": "Al", "density": 2.70,
+           "mu60": 0.0764, "power": 2.7},
+    "Cu": {"label": "铜", "spek": "Cu", "density": 8.96,
+           "mu60": 0.431, "power": 2.8},
+    "Sn": {"label": "锡", "spek": "Sn", "density": 7.31,
+           "mu60": 0.780, "power": 2.8},
+    "Pb": {"label": "铅", "spek": "Pb", "density": 11.35,
+           "mu60": 5.700, "power": 2.9},
+    "Ti": {"label": "钛", "spek": "Ti", "density": 4.51,
+           "mu60": 0.111, "power": 2.7},
+    "Fe": {"label": "铁", "spek": "Fe", "density": 7.87,
+           "mu60": 0.346, "power": 2.8},
+    "W": {"label": "钨", "spek": "W", "density": 19.30,
+           "mu60": 8.50, "power": 2.9},
+    "Water": {"label": "水", "spek": "Water, Liquid", "density": 1.00,
+              "mu60": 0.0206, "power": 2.7},
+    "PMMA": {"label": "PMMA",
+             "spek": "Polymethyl Methacrylate (Lucite Perspex or Plexiglas)",
+             "density": 1.19, "mu60": 0.0238, "power": 2.7},
+    "Bone": {"label": "骨", "spek": "Bone, Cortical (ICRP)", "density": 1.85,
+             "mu60": 0.0520, "power": 2.8},
+}
+
+# 界面显示名 -> 材料代码；"无滤过" 表示不加附加滤过
+_FILTER_MATERIALS = {
+    "无滤过": None,
+    "铝 Al": "Al",
+    "铜 Cu": "Cu",
+    "锡 Sn": "Sn",
+    "铅 Pb": "Pb",
+    "钛 Ti": "Ti",
+    "铁 Fe": "Fe",
+    "钨 W": "W",
+    "水 Water": "Water",
+    "PMMA": "PMMA",
+    "骨 Bone": "Bone",
+}
+
+# 兼容旧接口的预设滤过
 _FILTERS = {
     "无滤过": [],
     "铝滤过 1mm": [("Al", 1.0)],
@@ -530,34 +701,70 @@ _FILTERS = {
 }
 
 
-def _analytic_spectrum(kvp=80.0, filter_name="无滤过", n=240):
+def _filter_layers(filter_name=None, material=None, thickness_mm=None):
+    """把界面选择转换为 [(材料代码, 厚度 mm), ...]，厚度<=0 时忽略。"""
+    if material is not None:
+        code = _FILTER_MATERIALS.get(str(material), str(material))
+        if code is None:
+            return []
+        try:
+            thickness = float(thickness_mm)
+        except (TypeError, ValueError):
+            thickness = 0.0
+        if thickness <= 0.0:
+            return []
+        return [(str(code), thickness)]
+    if filter_name in _FILTERS:
+        return [(str(code), float(thickness))
+                for code, thickness in _FILTERS[filter_name]
+                if float(thickness) > 0.0]
+    return []
+
+
+def _filter_mu_mm(code, energy_kev):
+    """材料线性衰减系数近似（1/mm），60 keV 基准 + 幂律能量依赖。"""
+    spec = _FILTER_SPECS.get(code)
+    if spec is None:
+        return np.zeros_like(np.asarray(energy_kev, dtype=np.float64))
+    energy = np.maximum(np.asarray(energy_kev, dtype=np.float64), 1.0)
+    return float(spec["mu60"]) * (60.0 / energy) ** float(spec["power"])
+
+
+def _analytic_spectrum(kvp=80.0, filter_name=None, n=240, layers=None):
     """spekpy 不可用时的解析近似能谱（Kramers + 指数滤过）。"""
     e0 = float(kvp)
     energy = np.linspace(5.0, e0, n)
     counts = np.clip(e0 - energy, 0.0, None) * (energy / max(e0, 1.0))
-    mu_al = 0.135 * (60.0 / np.maximum(energy, 1.0)) ** 2.7
-    mu_cu = 5.0 * mu_al
-    thickness_al, thickness_cu = 2.5, 0.0  # 管壳固有滤过
-    for material, thickness in _FILTERS.get(filter_name, []):
-        if material == "Al":
-            thickness_al += thickness
-        elif material == "Cu":
-            thickness_cu += thickness
-    counts = counts * np.exp(-(mu_al * thickness_al + mu_cu * thickness_cu))
+    # 管壳固有 2.5 mm Al 滤过
+    counts = counts * np.exp(-_filter_mu_mm("Al", energy) * 2.5)
+    if layers is None:
+        layers = _filter_layers(filter_name=filter_name)
+    for code, thickness in layers:
+        counts = counts * np.exp(-_filter_mu_mm(code, energy) * float(thickness))
     return energy.astype(np.float32), counts.astype(np.float32)
 
 
-def spectrum_curve(kvp=80.0, filter_name="无滤过"):
+def spectrum_curve(kvp=80.0, filter_name=None, filter_material=None,
+                   filter_thickness_mm=None, filters=None):
     """返回 (能量 keV 数组, 光子数数组)。优先使用 spekpy。
 
-    任何球管都有约 2.5 mm Al 的固有滤过，界面上选择的附加滤过在此基础上叠加。
+    任何球管都有约 2.5 mm Al 的固有滤过，界面选择的附加滤过在此基础上叠加。
+    filter_material 为界面材料显示名，filter_thickness_mm 为厚度（mm）；
+    旧接口 filter_name 仍兼容。
     """
+    if filters is None:
+        filters = _filter_layers(filter_name=filter_name,
+                                 material=filter_material,
+                                 thickness_mm=filter_thickness_mm)
     if SPEKPY_AVAILABLE:
         try:
             spek = spekpy.Spek(kvp=float(kvp), mas=10.0)
             spek.filter("Al", 2.5)  # 管壳固有滤过
-            for material, thickness in _FILTERS.get(filter_name, []):
-                spek.filter(material, float(thickness))
+            for code, thickness in filters:
+                spec = _FILTER_SPECS.get(code)
+                spek_name = None if spec is None else spec.get("spek")
+                if spek_name and float(thickness) > 0.0:
+                    spek.filter(spek_name, float(thickness))
             energy, counts = spek.get_spectrum()
             energy = np.asarray(energy, dtype=np.float32)
             counts = np.asarray(counts, dtype=np.float32)
@@ -565,7 +772,7 @@ def spectrum_curve(kvp=80.0, filter_name="无滤过"):
                 return energy, counts
         except Exception:
             pass
-    return _analytic_spectrum(kvp, filter_name)
+    return _analytic_spectrum(kvp, n=240, layers=filters)
 
 
 def spectrum_statistics(energy, counts):
@@ -584,12 +791,17 @@ def spectrum_statistics(energy, counts):
 
 def spectral_drr(volume, spacing, angle_deg, kvp, filter_name,
                  ssd_mm, sid_mm, out_width, out_height,
-                 detector_pixel_mm=None, offset_x_mm=0.0, offset_y_mm=0.0):
+                 detector_pixel_mm=None, offset_x_mm=0.0, offset_y_mm=0.0,
+                 filter_material=None, filter_thickness_mm=None,
+                 detector_rx=0.0, detector_ry=0.0, detector_rz=0.0):
     """按能谱分带加权，模拟多能（束硬化）DRR。
 
     返回 (线积分图像, (spacing_x, spacing_y))。
     """
-    energy, counts = spectrum_curve(kvp, filter_name)
+    energy, counts = spectrum_curve(
+        kvp, filter_name=filter_name, filter_material=filter_material,
+        filter_thickness_mm=filter_thickness_mm,
+    )
     counts = np.asarray(counts, dtype=np.float64)
     if counts.size != energy.size or counts.sum() <= 0:
         counts = np.ones_like(energy, dtype=np.float64)
@@ -614,6 +826,8 @@ def spectral_drr(volume, spacing, angle_deg, kvp, filter_name,
             out_width=out_width, out_height=out_height,
             detector_pixel_mm=detector_pixel_mm,
             offset_x_mm=offset_x_mm, offset_y_mm=offset_y_mm,
+            detector_rx=detector_rx, detector_ry=detector_ry,
+            detector_rz=detector_rz,
         )
         pixel_spacing = spacing_band
         # 先在探测器信号域按能谱权重叠加，再取负对数回到线积分，
@@ -629,6 +843,8 @@ def spectral_drr(volume, spacing, angle_deg, kvp, filter_name,
             out_width=out_width, out_height=out_height,
             detector_pixel_mm=detector_pixel_mm,
             offset_x_mm=offset_x_mm, offset_y_mm=offset_y_mm,
+            detector_rx=detector_rx, detector_ry=detector_ry,
+            detector_rz=detector_rz,
         )
         return image, pixel_spacing
 
@@ -726,10 +942,13 @@ def _block_max_pool(mask, step):
     return blocks.any(axis=(1, 3, 5))
 
 
-def marching_cubes_mesh(volume, spacing, iso, max_dim=128, smooth=False):
+def marching_cubes_mesh(volume, spacing, iso, max_dim=128, smooth=False,
+                        solidify=True):
     """对 HU 体数据提取等值面。
 
     降采样时使用块内最大池化而不是抽样，保证 1-2 体素厚的骨壳不会被打断。
+    smooth=True 时先轻微膨胀闭合薄壳；solidify=True 会填充封闭空腔（颅骨等
+    薄壳结构），再用高斯场提取单层外表面，避免内/外表面交错产生条纹。
     """
     if not SKIMAGE_AVAILABLE:
         raise RuntimeError("三维重建需要 scikit-image（pip install scikit-image）")
@@ -747,15 +966,36 @@ def marching_cubes_mesh(volume, spacing, iso, max_dim=128, smooth=False):
         raise RuntimeError("当前阈值下没有可重建的体素，请降低骨阈值")
 
     if smooth and SCIPY_AVAILABLE:
-        # 先轻微膨胀让 1-2 体素厚的骨壳闭合，再用有符号距离场 + 高斯平滑
-        # 提取零等值面；这样既闭合光滑，又不会把薄骨壳整体溶掉
+        # 先轻微膨胀让 1-2 体素厚的骨壳闭合
         mask = ndi.binary_dilation(mask, iterations=1)
-        inside = ndi.distance_transform_edt(mask)
-        outside = ndi.distance_transform_edt(~mask)
-        field = ndi.gaussian_filter((inside - outside).astype(np.float32), sigma=1.0)
-        verts, faces, _, _ = skmeasure.marching_cubes(
-            field, level=0.0, spacing=used_spacing
-        )
+        if solidify:
+            # 颅骨等闭合薄壳：先闭运算补住体素级缺口，再填内部空腔，
+            # 最后做高斯平滑，只保留连续的外表面
+            structure = ndi.generate_binary_structure(3, 3)
+            mask = ndi.binary_closing(mask, structure, iterations=2)
+            filled = ndi.binary_fill_holes(mask)
+            if filled.sum() > 1.4 * max(int(mask.sum()), 1):
+                field = ndi.gaussian_filter(filled.astype(np.float32), sigma=2.2)
+                verts, faces, _, _ = skmeasure.marching_cubes(
+                    field, level=0.5, spacing=used_spacing
+                )
+            else:
+                inside = ndi.distance_transform_edt(mask)
+                outside = ndi.distance_transform_edt(~mask)
+                field = ndi.gaussian_filter(
+                    (inside - outside).astype(np.float32), sigma=1.0)
+                verts, faces, _, _ = skmeasure.marching_cubes(
+                    field, level=0.0, spacing=used_spacing
+                )
+        else:
+            # 不填充空腔时用有符号距离场，保留内表面和骨壳厚度
+            inside = ndi.distance_transform_edt(mask)
+            outside = ndi.distance_transform_edt(~mask)
+            field = ndi.gaussian_filter((inside - outside).astype(np.float32),
+                                        sigma=1.0)
+            verts, faces, _, _ = skmeasure.marching_cubes(
+                field, level=0.0, spacing=used_spacing
+            )
     else:
         verts, faces, _, _ = skmeasure.marching_cubes(
             mask.astype(np.float32), level=0.5, spacing=used_spacing
@@ -871,10 +1111,14 @@ def save_nifti_file(path, volume, spacing):
 def render_mesh_image(verts, faces, normals, width=800, height=800,
                       azimuth_deg=30.0, elevation_deg=15.0, zoom=1.0,
                       background=(12, 16, 22), antialias=True):
-    """正交投影 + 背面剔除 + 画家算法的软件三维渲染，返回 QImage。"""
+    """软件三维渲染：背面剔除 + 画家算法 + 双光源 Blinn-Phong + 超采样。"""
     verts = np.asarray(verts, dtype=np.float32)
     faces = np.asarray(faces, dtype=np.int32)
     normals = np.asarray(normals, dtype=np.float32)
+
+    out_w, out_h = max(64, int(width)), max(64, int(height))
+    supersample = 2 if antialias else 1
+    width, height = out_w * supersample, out_h * supersample
 
     azimuth = np.deg2rad(float(azimuth_deg))
     elevation = np.deg2rad(float(elevation_deg))
@@ -887,7 +1131,6 @@ def render_mesh_image(verts, faces, normals, width=800, height=800,
     rotation = rot_x @ rot_z
 
     points = verts @ rotation.T
-
     center = (points.min(axis=0) + points.max(axis=0)) / 2.0
     points = points - center
     extent = max(float(np.ptp(points[:, 0])), float(np.ptp(points[:, 1])), 1e-6)
@@ -904,9 +1147,32 @@ def render_mesh_image(verts, faces, normals, width=800, height=800,
     lengths[lengths == 0] = 1.0
     face_normals = face_normals / lengths[:, None]
 
-    light = np.array([0.35, 0.45, 0.82], dtype=np.float32)
-    light /= np.linalg.norm(light)
-    intensity = 0.18 + 0.82 * np.abs(face_normals @ light)
+    # 双光源 + Blinn-Phong 高光 + 边缘轮廓光
+    # 若有顶点法线，用三角形三个顶点法线的平均值做平滑着色，减少软件渲染的三角面感
+    shading_normals = face_normals
+    if (normals is not None and len(normals) == len(verts)
+            and len(normals) > 0):
+        smooth = normals[faces].mean(axis=1)
+        smooth_lengths = np.linalg.norm(smooth, axis=1)
+        smooth_lengths[smooth_lengths == 0] = 1.0
+        smooth = smooth / smooth_lengths[:, None]
+        if np.isfinite(smooth).all():
+            shading_normals = smooth.astype(np.float32)
+
+    key_light = np.array([0.38, 0.48, 0.80], dtype=np.float32)
+    key_light /= np.linalg.norm(key_light)
+    fill_light = np.array([-0.72, 0.28, 0.42], dtype=np.float32)
+    fill_light /= np.linalg.norm(fill_light)
+    view = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    half_vector = key_light + view
+    half_vector /= max(float(np.linalg.norm(half_vector)), 1e-6)
+
+    diffuse_key = np.clip(np.abs(shading_normals @ key_light), 0.0, 1.0)
+    diffuse_fill = np.clip(np.abs(shading_normals @ fill_light), 0.0, 1.0)
+    specular = np.clip(np.abs(shading_normals @ half_vector), 0.0, 1.0) ** 48.0
+    rim = np.clip(1.0 - np.abs(shading_normals[:, 2]), 0.0, 1.0) ** 2
+    intensity = (0.10 + 0.66 * diffuse_key + 0.24 * diffuse_fill
+                 + 0.35 * specular + 0.16 * rim)
     intensity = np.clip(intensity, 0.0, 1.0)
 
     face_depth = depth[faces].mean(axis=1)
@@ -918,17 +1184,30 @@ def render_mesh_image(verts, faces, normals, width=800, height=800,
         visible = np.arange(len(faces))
     order = visible[np.argsort(face_depth[visible])]
 
-    image = QImage(int(width), int(height), QImage.Format.Format_RGB32)
-    image.fill(QColor(*background))
+    image = QImage(width, height, QImage.Format.Format_RGB32)
     painter = QPainter(image)
     try:
+        gradient = QLinearGradient(0.0, 0.0, 0.0, float(height))
+        top = QColor(min(255, background[0] + 18),
+                     min(255, background[1] + 24),
+                     min(255, background[2] + 34))
+        bottom = QColor(max(0, background[0] - 6),
+                        max(0, background[1] - 5),
+                        max(0, background[2] - 3))
+        gradient.setColorAt(0.0, bottom)
+        gradient.setColorAt(0.55, QColor(*background))
+        gradient.setColorAt(1.0, top)
+        painter.fillRect(image.rect(), gradient)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(antialias))
         painter.setPen(Qt.PenStyle.NoPen)
-        base = np.array([232, 222, 202], dtype=np.float32)
+        base = np.array([236, 226, 206], dtype=np.float32)
+        cool = np.array([170, 194, 228], dtype=np.float32)
         for index in order:
             face = faces[index]
             shade = intensity[index]
-            color = base * shade
+            tint = 0.05 * diffuse_fill[index]
+            color = base * shade + cool * tint
+            color = np.clip(color, 0, 255)
             painter.setBrush(QColor(int(color[0]), int(color[1]), int(color[2])))
             painter.drawPolygon(QPolygonF([
                 QPointF(float(screen_x[face[0]]), float(screen_y[face[0]])),
@@ -937,7 +1216,11 @@ def render_mesh_image(verts, faces, normals, width=800, height=800,
             ]))
     finally:
         painter.end()
-    return image
+    if supersample > 1:
+        image = image.scaled(out_w, out_h,
+                             Qt.AspectRatioMode.IgnoreAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+    return apply_dither(image)
 
 
 
@@ -991,17 +1274,68 @@ def draw_axes_triad(painter, width, height, azimuth_deg=30.0, elevation_deg=15.0
 
 
 class VtkMeshRenderer:
-    """基于 VTK 离屏渲染的三维网格渲染器（z-buffer + Phong 光照）。"""
+    """基于 VTK 离屏渲染的三维网格渲染器（透视 + Phong + 三点光照）。"""
 
     def __init__(self, background=(12, 16, 22)):
         self.renderer = vtk.vtkRenderer()
-        self.renderer.SetBackground(*(channel / 255.0 for channel in background))
+        try:
+            self.renderer.GradientBackgroundOn()
+            self.renderer.SetBackground(0.012, 0.018, 0.030)
+            self.renderer.SetBackground2(0.055, 0.075, 0.105)
+        except Exception:
+            self.renderer.SetBackground(*(channel / 255.0 for channel in background))
         self.render_window = vtk.vtkRenderWindow()
         self.render_window.SetOffScreenRendering(1)
+        try:
+            self.render_window.SetMultiSamples(8)
+        except Exception:
+            pass
         self.render_window.AddRenderer(self.renderer)
         self.actor = None
         self.center = np.zeros(3, dtype=np.float64)
         self.radius = 1.0
+        self._ssao = None
+        self._ssao_delegate = None
+        try:
+            self._ssao = vtk.vtkSSAOPass()
+            self._ssao.SetKernelSize(64)
+            self._ssao.SetBias(0.008)
+            self._ssao.SetRadius(10.0)
+            self._ssao_delegate = vtk.vtkRenderStepsPass()
+            self._ssao.SetDelegatePass(self._ssao_delegate)
+            self.renderer.SetPass(self._ssao)
+        except Exception:
+            self._ssao = None
+            self._ssao_delegate = None
+        self._setup_lights()
+
+    def _setup_lights(self):
+        """三点光照：暖色主光 + 冷色补光 + 暖色轮廓光。"""
+        self._fill_light = None
+        self._rim_light = None
+        try:
+            self.renderer.RemoveAllLights()
+            key = vtk.vtkLight()
+            key.SetLightTypeToHeadlight()
+            key.SetColor(1.0, 0.95, 0.88)
+            key.SetIntensity(0.78)
+            self.renderer.AddLight(key)
+
+            fill = vtk.vtkLight()
+            fill.SetLightTypeToSceneLight()
+            fill.SetColor(0.52, 0.66, 0.95)
+            fill.SetIntensity(0.30)
+            self.renderer.AddLight(fill)
+            self._fill_light = fill
+
+            rim = vtk.vtkLight()
+            rim.SetLightTypeToSceneLight()
+            rim.SetColor(1.0, 0.72, 0.46)
+            rim.SetIntensity(0.32)
+            self.renderer.AddLight(rim)
+            self._rim_light = rim
+        except Exception:
+            pass
 
     def set_mesh(self, verts, faces, normals):
         verts = np.ascontiguousarray(verts, dtype=np.float32)
@@ -1028,26 +1362,36 @@ class VtkMeshRenderer:
 
         mapper = vtk.vtkPolyDataMapper()
         mapper.ScalarVisibilityOff()
-
-        # 用 vtkPolyDataNormals 统一法线方向，避免自算法线局部不一致产生“麻点”
-        normals_filter = vtk.vtkPolyDataNormals()
-        normals_filter.SetInputData(polydata)
-        normals_filter.ConsistencyOn()
-        normals_filter.AutoOrientNormalsOn()
-        normals_filter.SplittingOff()
-        normals_filter.Update()
-        surface = normals_filter.GetOutput()
+        surface = None
+        if normals is not None and len(normals) == len(verts):
+            surface = polydata
+        if surface is None:
+            # 没有外部法线时统一法线方向
+            normals_filter = vtk.vtkPolyDataNormals()
+            normals_filter.SetInputData(polydata)
+            normals_filter.ConsistencyOn()
+            normals_filter.AutoOrientNormalsOn()
+            normals_filter.SplittingOff()
+            normals_filter.SetFeatureAngle(60.0)
+            normals_filter.Update()
+            surface = normals_filter.GetOutput()
         mapper.SetInputData(surface)
 
         actor = vtk.vtkActor()
         actor.SetMapper(mapper)
         prop = actor.GetProperty()
-        prop.SetColor(0.91, 0.87, 0.79)
+        prop.SetColor(0.93, 0.90, 0.84)          # 象牙骨色
         prop.SetInterpolationToPhong()
-        prop.SetAmbient(0.18)
-        prop.SetDiffuse(0.82)
-        prop.SetSpecular(0.18)
-        prop.SetSpecularPower(24.0)
+        prop.SetAmbient(0.12)
+        prop.SetDiffuse(0.92)
+        prop.SetSpecular(0.38)
+        prop.SetSpecularPower(52.0)
+        try:
+            prop.SetAmbientColor(0.14, 0.13, 0.12)
+            prop.SetSpecularColor(1.0, 0.97, 0.90)
+            prop.BackfaceCullingOn()
+        except Exception:
+            pass
 
         self.renderer.RemoveAllViewProps()
         self.renderer.AddActor(actor)
@@ -1063,23 +1407,55 @@ class VtkMeshRenderer:
                           bounds[5] - bounds[4]) / 2.0
         if self.radius <= 0:
             self.radius = 1.0
+        if self._ssao is not None:
+            try:
+                self._ssao.SetRadius(self.radius * 0.08)
+            except Exception:
+                pass
 
     def clear(self):
         self.renderer.RemoveAllViewProps()
         self.actor = None
 
-    def render(self, width, height, azimuth_deg, elevation_deg, zoom=1.0):
-        width = max(64, int(width))
-        height = max(64, int(height))
-        self.render_window.SetSize(width, height)
+    def _update_lights(self, azimuth_deg, elevation_deg):
+        if self._fill_light is None or self._rim_light is None:
+            return
+        azimuth = np.deg2rad(float(azimuth_deg))
+        elevation = np.deg2rad(float(elevation_deg))
+        radius = self.radius
+        center = self.center
+        fill_offset = radius * np.array([
+            -1.15 * np.cos(elevation) * np.cos(azimuth),
+            -1.15 * np.cos(elevation) * np.sin(azimuth),
+            0.85 + 0.35 * np.sin(elevation),
+        ])
+        rim_offset = radius * np.array([
+            0.95 * np.cos(elevation) * np.sin(azimuth),
+            -0.95 * np.cos(elevation) * np.cos(azimuth),
+            1.25,
+        ])
+        for light, offset in ((self._fill_light, fill_offset),
+                              (self._rim_light, rim_offset)):
+            light.SetPosition(*(center + offset))
+            light.SetFocalPoint(*center)
+
+    def render(self, width, height, azimuth_deg, elevation_deg, zoom=1.0,
+               fast=False):
+        output_width = max(64, int(width))
+        output_height = max(64, int(height))
+        supersample = 1 if fast else 2
+        render_width = output_width * supersample
+        render_height = output_height * supersample
+        self.render_window.SetSize(render_width, render_height)
 
         camera = self.renderer.GetActiveCamera()
-        camera.ParallelProjectionOn()
+        camera.ParallelProjectionOff()
+        camera.SetViewAngle(28.0)
         camera.SetViewUp(0.0, 0.0, 1.0)
 
         azimuth = np.deg2rad(float(azimuth_deg))
         elevation = np.deg2rad(float(np.clip(elevation_deg, -85.0, 85.0)))
-        distance = self.radius * 3.0
+        distance = self.radius * 4.4
         position = self.center + distance * np.array([
             np.cos(elevation) * np.sin(azimuth),
             -np.cos(elevation) * np.cos(azimuth),
@@ -1087,8 +1463,10 @@ class VtkMeshRenderer:
         ])
         camera.SetPosition(*position)
         camera.SetFocalPoint(*self.center)
-        camera.SetParallelScale(self.radius * 1.05 / max(float(zoom), 0.05))
+        camera.SetDistance(distance / max(float(zoom), 0.05))
+        self.renderer.ResetCameraClippingRange()
 
+        self._update_lights(azimuth_deg, elevation_deg)
         self.render_window.Render()
 
         window_to_image = vtk.vtkWindowToImageFilter()
@@ -1103,14 +1481,32 @@ class VtkMeshRenderer:
         dims = rendered.GetDimensions()
         array = vtk_to_numpy(scalars).reshape(dims[1], dims[0], -1)[::-1]
         rgb = np.ascontiguousarray(array[:, :, :3]).astype(np.int16)
-        # 轻微抖动，打散 8 位色的渐变条纹
-        bayer = np.array([[0, 8, 2, 10], [12, 4, 14, 6],
-                          [3, 11, 1, 9], [15, 7, 13, 5]], dtype=np.int16)
-        height, width = rgb.shape[:2]
-        pattern = np.tile(bayer, (height // 4 + 1, width // 4 + 1))[:height, :width]
-        rgb = np.clip(rgb + ((pattern - 8) // 6)[:, :, None], 0, 255).astype(np.uint8)
-        return QImage(rgb.data, dims[0], dims[1], 3 * dims[0],
-                      QImage.Format.Format_RGB888).copy()
+
+        # 轻微暗角，让轮廓更有立体感
+        height_px, width_px = rgb.shape[:2]
+        yy, xx = np.mgrid[0:height_px, 0:width_px]
+        nx = (xx - width_px / 2.0) / max(width_px / 2.0, 1.0)
+        ny = (yy - height_px / 2.0) / max(height_px / 2.0, 1.0)
+        vignette = 1.0 - 0.16 * np.clip((nx * nx + ny * ny) / 2.0, 0.0, 1.0)
+        rgb = np.clip(rgb * vignette[:, :, None], 0, 255).astype(np.uint8)
+
+        # 个别离屏驱动不支持 SSAO 时输出全黑，自动关闭并重绘一次
+        if self._ssao is not None and float(np.mean(rgb)) < 1.0:
+            self._ssao = None
+            try:
+                self.renderer.SetPass(None)
+            except Exception:
+                pass
+            return self.render(width, height, azimuth_deg, elevation_deg,
+                               zoom, fast=fast)
+
+        image = QImage(rgb.data, dims[0], dims[1], 3 * dims[0],
+                       QImage.Format.Format_RGB888).copy()
+        if supersample > 1:
+            image = image.scaled(output_width, output_height,
+                                 Qt.AspectRatioMode.IgnoreAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+        return apply_dither(image)
 
 
 class CArmRenderer:
@@ -1191,7 +1587,7 @@ class CArmRenderer:
         normals.Update()
         self.anatomy_polydata = normals.GetOutput()
 
-    def _add_detector_image(self, detector, normal):
+    def _add_detector_image(self, detector, normal, horizontal=None, vertical=None):
         if self.detector_gray is None:
             return
         gray = self.detector_gray[::-1]  # VTK 原点在左下
@@ -1216,6 +1612,9 @@ class CArmRenderer:
             horizontal = np.array([1.0, 0.0, 0.0])
         horizontal = horizontal / np.linalg.norm(horizontal)
         vertical = np.array([0.0, 0.0, 1.0])
+        if horizontal is not None and vertical is not None:
+            horizontal = np.asarray(horizontal, dtype=np.float64)
+            vertical = np.asarray(vertical, dtype=np.float64)
         center = detector + normal * 24.0
 
         matrix = vtk.vtkMatrix4x4()
@@ -1246,13 +1645,27 @@ class CArmRenderer:
         prop.SetSpecularPower(28.0)
         self.renderer.AddActor(actor)
 
-    def _build_scene(self, ssd, sid, angle_deg):
+    def _build_scene(self, ssd, sid, angle_deg, det_rx=0.0, det_ry=0.0,
+                     det_rz=0.0):
         detector_distance = max(sid - ssd, 50.0)
         theta = np.deg2rad(float(angle_deg))
         normal = np.array([np.sin(theta), -np.cos(theta), 0.0])
         source = normal * ssd
         detector = -normal * detector_distance
         cream = (0.94, 0.93, 0.90)
+
+        # 探测器局部姿态：先机架 Z，再叠加 RX/RY/RZ
+        base_horizontal = np.array([-normal[1], normal[0], 0.0])
+        if np.linalg.norm(base_horizontal) < 1e-6:
+            base_horizontal = np.array([1.0, 0.0, 0.0])
+        base_horizontal /= np.linalg.norm(base_horizontal)
+        base_vertical = np.array([0.0, 0.0, 1.0])
+        detector_rotation = rotation_from_euler(
+            (float(det_rx), float(det_ry), float(det_rz))
+        )
+        image_horizontal = detector_rotation @ base_horizontal
+        image_vertical = detector_rotation @ base_vertical
+        image_normal = detector_rotation @ normal
 
         # C 形臂：在 (法向, z) 平面内连接球管与探测器的圆弧
         center = normal * (ssd - sid / 2.0)
@@ -1311,14 +1724,22 @@ class CArmRenderer:
         focal.SetCenter(*(source - normal * 150.0))
         self._add_source(focal, (1.0, 0.58, 0.16), 1.0, 0.4)
 
-        # 探测器外框：先按机架角度旋转，再平移到探测器位置
+        # 探测器外框：按探测器姿态矩阵放置
         panel = vtk.vtkCubeSource()
         panel.SetXLength(450.0)
         panel.SetYLength(22.0)
         panel.SetZLength(340.0)
+        panel_matrix = vtk.vtkMatrix4x4()
+        for column, vector in enumerate((image_horizontal, image_normal,
+                                         image_vertical)):
+            panel_matrix.SetElement(0, column, float(vector[0]))
+            panel_matrix.SetElement(1, column, float(vector[1]))
+            panel_matrix.SetElement(2, column, float(vector[2]))
+        panel_matrix.SetElement(0, 3, float(detector[0]))
+        panel_matrix.SetElement(1, 3, float(detector[1]))
+        panel_matrix.SetElement(2, 3, float(detector[2]))
         panel_transform = vtk.vtkTransform()
-        panel_transform.Translate(*detector)
-        panel_transform.RotateZ(float(angle_deg))
+        panel_transform.SetMatrix(panel_matrix)
         panel_filter = vtk.vtkTransformPolyDataFilter()
         panel_filter.SetInputConnection(panel.GetOutputPort())
         panel_filter.SetTransform(panel_transform)
@@ -1326,7 +1747,8 @@ class CArmRenderer:
         self._add_polydata(panel_filter.GetOutput(), (0.86, 0.86, 0.84), 1.0, 0.25)
 
         # 探测器上贴当前 DRR 图像
-        self._add_detector_image(detector, normal)
+        self._add_detector_image(detector, image_normal,
+                                 image_horizontal, image_vertical)
 
         # 等中心悬浮的解剖表面
         self._add_anatomy()
@@ -1338,12 +1760,12 @@ class CArmRenderer:
         self._add_source(isocenter, (0.95, 0.30, 0.30), 1.0, 0.3)
 
     def render(self, ssd_mm=1000.0, sid_mm=1500.0, angle_deg=0.0,
-               width=420, height=420):
+               width=420, height=420, det_rx=0.0, det_ry=0.0, det_rz=0.0):
         ssd = max(float(ssd_mm), 50.0)
         sid = max(float(sid_mm), ssd + 50.0)
         self.window.SetSize(max(int(width), 64), max(int(height), 64))
         self.renderer.RemoveAllViewProps()
-        self._build_scene(ssd, sid, angle_deg)
+        self._build_scene(ssd, sid, angle_deg, det_rx, det_ry, det_rz)
 
         # 固定观察方向：从球管一侧偏上方观察，能看到 C 形弧和探测器平面
         position = np.array([-0.95, -1.55, 0.70]) * sid
@@ -1385,6 +1807,9 @@ class CArmView(QGraphicsView):
         self.ssd = 1000.0
         self.sid = 1500.0
         self.angle = 0.0
+        self.det_rx = 0.0
+        self.det_ry = 0.0
+        self.det_rz = 0.0
         self._renderer = None
         if VTK_AVAILABLE:
             try:
@@ -1402,10 +1827,14 @@ class CArmView(QGraphicsView):
         self.scene().setSceneRect(0, 0, max(self.viewport().width(), 200),
                                   max(self.viewport().height(), 200))
 
-    def update_geometry(self, ssd_mm, sid_mm, angle_deg):
+    def update_geometry(self, ssd_mm, sid_mm, angle_deg,
+                        det_rx=0.0, det_ry=0.0, det_rz=0.0):
         self.ssd = float(ssd_mm)
         self.sid = float(sid_mm)
         self.angle = float(angle_deg)
+        self.det_rx = float(det_rx)
+        self.det_ry = float(det_ry)
+        self.det_rz = float(det_rz)
         self.render()
 
     def set_detector_image(self, array):
@@ -1428,7 +1857,8 @@ class CArmView(QGraphicsView):
         height = max(self.viewport().height(), 200)
         try:
             image = self._renderer.render(self.ssd, self.sid, self.angle,
-                                          width, height)
+                                          width, height,
+                                          self.det_rx, self.det_ry, self.det_rz)
         except Exception as exc:
             self._show_message("C 臂渲染失败：%s" % exc)
             return
@@ -1509,6 +1939,7 @@ def save_array_png(path, array):
 def generate_drr_sequence(volume, spacing, out_dir, angles, energy_kev,
                           ssd_mm, sid_mm, out_width, out_height,
                           detector_pixel_mm, offset_x_mm, offset_y_mm,
+                          detector_rx=0.0, detector_ry=0.0, detector_rz=0.0,
                           progress_cb=None):
     """批量生成 DRR 角度序列，返回写出的 PNG 路径列表。"""
     os.makedirs(out_dir, exist_ok=True)
@@ -1521,7 +1952,10 @@ def generate_drr_sequence(volume, spacing, out_dir, angles, energy_kev,
                                out_width=int(out_width), out_height=int(out_height),
                                detector_pixel_mm=detector_pixel_mm,
                                offset_x_mm=float(offset_x_mm),
-                               offset_y_mm=float(offset_y_mm))
+                               offset_y_mm=float(offset_y_mm),
+                               detector_rx=float(detector_rx),
+                               detector_ry=float(detector_ry),
+                               detector_rz=float(detector_rz))
         path = os.path.join(
             out_dir, "drr_%03d_%+06.1fdeg.png" % (index, float(angle))
         )
@@ -2369,7 +2803,8 @@ class MeshGraphicsView(QGraphicsView):
         if self._vtk_renderer is not None:
             try:
                 image = self._vtk_renderer.render(
-                    width, height, self.azimuth, self.elevation, self.zoom
+                    width, height, self.azimuth, self.elevation, self.zoom,
+                    fast=fast,
                 )
             except Exception:
                 self._vtk_renderer = None
@@ -2472,6 +2907,9 @@ class MedSimMainWindow(QMainWindow):
         self.ssd_spin.valueChanged.connect(self._update_carm)
         self.sid_spin.valueChanged.connect(self._update_carm)
         self.angle_spin.valueChanged.connect(self._update_carm)
+        self.detector_rx_spin.valueChanged.connect(self._update_carm)
+        self.detector_ry_spin.valueChanged.connect(self._update_carm)
+        self.detector_rz_spin.valueChanged.connect(self._update_carm)
         self._update_carm()
 
     # ---------------------------- 顶部菜单与工具栏 ----------------------------
@@ -2961,6 +3399,23 @@ class MedSimMainWindow(QMainWindow):
         self.angle_spin = self._spin(-180, 180, 0, " °", 1.0, 1)
         geo_layout.addWidget(QLabel("机架旋转角度:"))
         geo_layout.addWidget(self.angle_spin)
+
+        detector_grid = QGridLayout()
+        detector_grid.setHorizontalSpacing(6)
+        self.detector_rx_spin = self._spin(-90, 90, 0, " °", 0.5, 1)
+        self.detector_ry_spin = self._spin(-90, 90, 0, " °", 0.5, 1)
+        self.detector_rz_spin = self._spin(-180, 180, 0, " °", 0.5, 1)
+        detector_grid.addWidget(QLabel("探测器 RX:"), 0, 0)
+        detector_grid.addWidget(self.detector_rx_spin, 0, 1)
+        detector_grid.addWidget(QLabel("探测器 RY:"), 1, 0)
+        detector_grid.addWidget(self.detector_ry_spin, 1, 1)
+        detector_grid.addWidget(QLabel("探测器 RZ:"), 2, 0)
+        detector_grid.addWidget(self.detector_rz_spin, 2, 1)
+        geo_layout.addLayout(detector_grid)
+        detector_hint = QLabel("探测器姿态绕等中心旋转；先机架 Z，再叠加 RX→RY→RZ。")
+        detector_hint.setWordWrap(True)
+        detector_hint.setStyleSheet("color: #788;")
+        geo_layout.addWidget(detector_hint)
         geo_group.setLayout(geo_layout)
         layout.addWidget(geo_group)
 
@@ -3037,17 +3492,58 @@ class MedSimMainWindow(QMainWindow):
         phantom_group.setLayout(phantom_layout)
         layout.addWidget(phantom_group)
 
-        param_group = QGroupBox("模体参数")
+        param_group = QGroupBox("模体参数（可自行输入）")
         param_layout = QVBoxLayout()
-        self.phantom_size_spin = self._spin(80, 500, 200, " mm", 10.0, 0)
-        param_layout.addWidget(QLabel("模体直径 / 视场:"))
+
+        self.phantom_size_spin = self._spin(60, 800, 200, " mm", 10.0, 0)
+        param_layout.addWidget(QLabel("视场 FOV（体数据覆盖范围）:"))
         param_layout.addWidget(self.phantom_size_spin)
 
-        self.volume_res_combo = QComboBox()
-        self.volume_res_combo.addItems(["96x96x96", "128x128x128", "160x160x160"])
-        self.volume_res_combo.setCurrentText("128x128x128")
-        param_layout.addWidget(QLabel("体数据分辨率:"))
-        param_layout.addWidget(self.volume_res_combo)
+        geometry_grid = QGridLayout()
+        geometry_grid.setHorizontalSpacing(6)
+        self.phantom_dx_spin = self._spin(20, 600, 160, " mm", 5.0, 1)
+        self.phantom_dy_spin = self._spin(20, 600, 140, " mm", 5.0, 1)
+        self.phantom_dz_spin = self._spin(20, 600, 180, " mm", 5.0, 1)
+        self.phantom_rotation_spin = self._spin(-180, 180, 0, " °", 1.0, 1)
+        self.phantom_feature_spin = self._spin(2, 300, 30, " mm", 1.0, 1)
+        geometry_grid.addWidget(QLabel("左右径 X:"), 0, 0)
+        geometry_grid.addWidget(self.phantom_dx_spin, 0, 1)
+        geometry_grid.addWidget(QLabel("前后径 Y:"), 1, 0)
+        geometry_grid.addWidget(self.phantom_dy_spin, 1, 1)
+        geometry_grid.addWidget(QLabel("高度 Z:"), 2, 0)
+        geometry_grid.addWidget(self.phantom_dz_spin, 2, 1)
+        geometry_grid.addWidget(QLabel("旋转角:"), 3, 0)
+        geometry_grid.addWidget(self.phantom_rotation_spin, 3, 1)
+        geometry_grid.addWidget(QLabel("内部结构尺寸:"), 4, 0)
+        geometry_grid.addWidget(self.phantom_feature_spin, 4, 1)
+        param_layout.addLayout(geometry_grid)
+
+        tissue_grid = QGridLayout()
+        tissue_grid.setHorizontalSpacing(6)
+        self.phantom_bone_spin = self._spin(-1000, 3000, 1000, " HU", 10.0, 0)
+        self.phantom_soft_spin = self._spin(-1000, 1000, 40, " HU", 10.0, 0)
+        tissue_grid.addWidget(QLabel("骨 HU:"), 0, 0)
+        tissue_grid.addWidget(self.phantom_bone_spin, 0, 1)
+        tissue_grid.addWidget(QLabel("软组织 HU:"), 1, 0)
+        tissue_grid.addWidget(self.phantom_soft_spin, 1, 1)
+        param_layout.addLayout(tissue_grid)
+
+        resolution_row = QHBoxLayout()
+        resolution_row.addWidget(QLabel("体素分辨率 X/Y/Z:"))
+        self.phantom_nx_spin = self._int_spin(16, 512, 128, "", 16)
+        self.phantom_ny_spin = self._int_spin(16, 512, 128, "", 16)
+        self.phantom_nz_spin = self._int_spin(16, 512, 128, "", 16)
+        for spin in (self.phantom_nx_spin, self.phantom_ny_spin,
+                     self.phantom_nz_spin):
+            spin.setMaximumWidth(76)
+            resolution_row.addWidget(spin)
+        param_layout.addLayout(resolution_row)
+
+        hint = QLabel("Shepp-Logan 使用 X/Y/Z 尺寸缩放标准头部；Catphan/"
+                      "骨盆/水模/自定义模体使用这些尺寸生成椭球体。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #788;")
+        param_layout.addWidget(hint)
         param_group.setLayout(param_layout)
         layout.addWidget(param_group)
 
@@ -3071,9 +3567,23 @@ class MedSimMainWindow(QMainWindow):
         spec_layout.addWidget(self.kv_spin)
 
         self.filter_combo = QComboBox()
-        self.filter_combo.addItems(list(_FILTERS.keys()))
-        spec_layout.addWidget(QLabel("附加滤过:"))
+        self.filter_combo.addItems(list(_FILTER_MATERIALS.keys()))
+        self.filter_combo.setCurrentText("无滤过")
+        spec_layout.addWidget(QLabel("附加滤过材料:"))
         spec_layout.addWidget(self.filter_combo)
+
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("滤过厚度:"))
+        self.filter_thickness_spin = self._spin(0.0, 50.0, 1.0, " mm", 0.1, 2)
+        filter_row.addWidget(self.filter_thickness_spin)
+        spec_layout.addLayout(filter_row)
+        self.filter_info_label = QLabel("固有滤过 2.5 mm Al + 附加 铝 1.0 mm")
+        self.filter_info_label.setStyleSheet("color: #788;")
+        self.filter_info_label.setWordWrap(True)
+        spec_layout.addWidget(self.filter_info_label)
+        self.filter_combo.currentTextChanged.connect(self._update_filter_info)
+        self.filter_thickness_spin.valueChanged.connect(self._update_filter_info)
+        self._update_filter_info()
         spec_group.setLayout(spec_layout)
         layout.addWidget(spec_group)
 
@@ -3151,13 +3661,9 @@ class MedSimMainWindow(QMainWindow):
         param_layout.addWidget(QLabel("等值面 / 骨阈值:"))
         param_layout.addWidget(self.recon_thresh)
 
-        self.recon_res_combo = QComboBox()
-        self.recon_res_combo.addItems(["64x64x64", "96x96x96",
-                                       "128x128x128", "160x160x160",
-                                       "192x192x192"])
-        self.recon_res_combo.setCurrentText("128x128x128")
-        param_layout.addWidget(QLabel("重建体素上限（不超过原始分辨率）:"))
-        param_layout.addWidget(self.recon_res_combo)
+        self.recon_limit_spin = self._int_spin(16, 4096, 128, " 体素", 16)
+        param_layout.addWidget(QLabel("重建体素上限（可自行输入，实际不超过原始）:"))
+        param_layout.addWidget(self.recon_limit_spin)
 
         self.recon_shape_edit = QLineEdit("")
         self.recon_shape_edit.setPlaceholderText("X×Y×Z，留空=原始分辨率")
@@ -3175,6 +3681,12 @@ class MedSimMainWindow(QMainWindow):
         self.smooth_check = QCheckBox("启用表面平滑")
         self.smooth_check.setChecked(True)
         param_layout.addWidget(self.smooth_check)
+        self.recon_solid_check = QCheckBox("闭合内部空腔（推荐骨骼 / 颅骨）")
+        self.recon_solid_check.setChecked(True)
+        self.recon_solid_check.setToolTip(
+            "填充封闭的骨内空腔后再做高斯平滑，得到连续的单层外表面，"
+            "避免颅骨薄壳的内外表面交错产生条纹。")
+        param_layout.addWidget(self.recon_solid_check)
         param_group.setLayout(param_layout)
         layout.addWidget(param_group)
 
@@ -3355,7 +3867,10 @@ class MedSimMainWindow(QMainWindow):
         if hasattr(self, "carm_view"):
             self.carm_view.update_geometry(self.ssd_spin.value(),
                                            self.sid_spin.value(),
-                                           self.angle_spin.value())
+                                           self.angle_spin.value(),
+                                           self.detector_rx_spin.value(),
+                                           self.detector_ry_spin.value(),
+                                           self.detector_rz_spin.value())
 
     def _update_carm_anatomy(self):
         if not hasattr(self, "carm_view"):
@@ -3367,7 +3882,7 @@ class MedSimMainWindow(QMainWindow):
             verts, faces, _ = marching_cubes_mesh(
                 self.current_ct, self.ct_spacing,
                 float(self.recon_thresh.value()),
-                max_dim=64, smooth=True,
+                max_dim=64, smooth=True, solidify=True,
             )
         except Exception:
             self.carm_view.set_anatomy_mesh(None, None)
@@ -3582,14 +4097,24 @@ class MedSimMainWindow(QMainWindow):
 
     # ---------------------------- 通用辅助 ----------------------------
     def _volume_shape(self):
-        text = self.volume_res_combo.currentText()
         try:
-            parts = [int(v) for v in text.lower().split("x")]
-            if len(parts) == 3:
-                return tuple(parts)
-        except ValueError:
-            pass
-        return (128, 128, 128)
+            return (int(self.phantom_nz_spin.value()),
+                    int(self.phantom_ny_spin.value()),
+                    int(self.phantom_nx_spin.value()))
+        except (AttributeError, ValueError):
+            return (128, 128, 128)
+
+    def _phantom_params(self):
+        """收集模体仿真的自定义参数。"""
+        return {
+            "diameter_x_mm": float(self.phantom_dx_spin.value()),
+            "diameter_y_mm": float(self.phantom_dy_spin.value()),
+            "height_mm": float(self.phantom_dz_spin.value()),
+            "rotation_deg": float(self.phantom_rotation_spin.value()),
+            "feature_mm": float(self.phantom_feature_spin.value()),
+            "bone_hu": float(self.phantom_bone_spin.value()),
+            "soft_hu": float(self.phantom_soft_spin.value()),
+        }
 
     def _output_size(self):
         return (int(self.drr_width_spin.value()),
@@ -3605,15 +4130,19 @@ class MedSimMainWindow(QMainWindow):
                 float(self.drr_offset_x_spin.value()),
                 float(self.drr_offset_y_spin.value()))
 
+    def _detector_rotation(self):
+        return (float(self.detector_rx_spin.value()),
+                float(self.detector_ry_spin.value()),
+                float(self.detector_rz_spin.value()))
+
     def _update_drr_spacing_enabled(self, auto):
         self.drr_pixel_x_spin.setEnabled(not auto)
         self.drr_pixel_y_spin.setEnabled(not auto)
 
     def _recon_limit(self):
-        text = self.recon_res_combo.currentText().lower()
         try:
-            return int(text.split("x")[0])
-        except ValueError:
+            return int(self.recon_limit_spin.value())
+        except (AttributeError, ValueError):
             return 128
 
     @staticmethod
@@ -3651,7 +4180,9 @@ class MedSimMainWindow(QMainWindow):
             return volume, spacing, self._recon_limit()
         resampled, new_spacing = resample_volume(volume, spacing,
                                                  shape, spacing_out)
-        return resampled, new_spacing, max(resampled.shape)
+        # 显式输出网格只决定 MPR 重采样网格；Marching Cubes 的体素上限
+        # 始终使用用户在“重建体素上限”中输入的值。
+        return resampled, new_spacing, self._recon_limit()
 
     def _sync_recon_grid_fields(self):
         if self.current_ct is None:
@@ -3661,9 +4192,32 @@ class MedSimMainWindow(QMainWindow):
         self.recon_shape_edit.setText("%dx%dx%d" % (nx, ny, nz))
         self.recon_spacing_edit.setText("%.6gx%.6gx%.6g" % (dx, dy, dz))
 
+    def _filter_settings(self):
+        """返回 (材料显示名, 厚度 mm, 描述文字)。"""
+        display = self.filter_combo.currentText()
+        thickness = float(self.filter_thickness_spin.value())
+        code = _FILTER_MATERIALS.get(display)
+        if code is None:
+            description = "固有滤过 2.5 mm Al（无附加滤过）"
+        else:
+            spec = _FILTER_SPECS.get(code, {})
+            description = ("固有滤过 2.5 mm Al + 附加 %s %.2f mm（密度 %.2f g/cm³）"
+                           % (spec.get("label", display), thickness,
+                              float(spec.get("density", 0.0))))
+        return display, thickness, description
+
+    def _update_filter_info(self, *_):
+        if not hasattr(self, "filter_info_label"):
+            return
+        _, _, description = self._filter_settings()
+        self.filter_info_label.setText(description)
+
     def _mean_energy(self):
-        energy, counts = spectrum_curve(self.kv_spin.value(),
-                                        self.filter_combo.currentText())
+        display, thickness, _ = self._filter_settings()
+        energy, counts = spectrum_curve(
+            self.kv_spin.value(), filter_material=display,
+            filter_thickness_mm=thickness,
+        )
         stats = spectrum_statistics(energy, counts)
         if stats["mean_kev"] <= 0:
             return float(self.kv_spin.value()) * 0.6
@@ -3674,7 +4228,8 @@ class MedSimMainWindow(QMainWindow):
             shape = self._volume_shape()
             fov_mm = float(self.phantom_size_spin.value())
             self.current_ct, self.ct_spacing = build_demo_volume(
-                self.phantom_combo.currentText(), shape, fov_mm, fov_mm
+                self.phantom_combo.currentText(), shape, fov_mm,
+                params=self._phantom_params()
             )
             self.status_bar.showMessage(
                 "未导入数据，已自动生成演示体模：%s" % self.phantom_combo.currentText()
@@ -3824,6 +4379,7 @@ class MedSimMainWindow(QMainWindow):
             width, height = self._output_size()
             pixel_x, pixel_y, offset_x, offset_y = self._drr_detector_params()
             detector = None if pixel_x is None else (pixel_x, pixel_y)
+            detector_rx, detector_ry, detector_rz = self._detector_rotation()
             image, pixel_mm = drr_project(
                 volume, spacing,
                 angle_deg=float(self.angle_spin.value()),
@@ -3833,6 +4389,8 @@ class MedSimMainWindow(QMainWindow):
                 out_width=width, out_height=height,
                 detector_pixel_mm=detector,
                 offset_x_mm=offset_x, offset_y_mm=offset_y,
+                detector_rx=detector_rx, detector_ry=detector_ry,
+                detector_rz=detector_rz,
             )
         except Exception as exc:
             QApplication.restoreOverrideCursor()
@@ -3852,9 +4410,10 @@ class MedSimMainWindow(QMainWindow):
         self.carm_view.set_detector_image(image)
         self.status_bar.showMessage(
             "DRR 生成完成：%d×%d px，角度 %.1f°，像素 %.3f×%.3f mm，"
-            "探测器偏移 (%.1f, %.1f) mm"
+            "探测器偏移 (%.1f, %.1f) mm，姿态 RX %.1f° RY %.1f° RZ %.1f°"
             % (width, height, float(self.angle_spin.value()),
-               pixel_mm[0], pixel_mm[1], offset_x, offset_y)
+               pixel_mm[0], pixel_mm[1], offset_x, offset_y,
+               detector_rx, detector_ry, detector_rz)
         )
 
     def batch_drr(self, out_dir=None):
@@ -3876,6 +4435,7 @@ class MedSimMainWindow(QMainWindow):
         width, height = self._output_size()
         pixel_x, pixel_y, offset_x, offset_y = self._drr_detector_params()
         detector = None if pixel_x is None else (pixel_x, pixel_y)
+        detector_rx, detector_ry, detector_rz = self._detector_rotation()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
@@ -3886,6 +4446,7 @@ class MedSimMainWindow(QMainWindow):
             self._mean_energy(), float(self.ssd_spin.value()),
             float(self.sid_spin.value()), width, height,
             detector, offset_x, offset_y,
+            detector_rx, detector_ry, detector_rz,
         )
         self._batch_thread.progress.connect(self.progress_bar.setValue)
         self._batch_thread.done.connect(self._on_batch_done)
@@ -3914,7 +4475,8 @@ class MedSimMainWindow(QMainWindow):
             shape = self._volume_shape()
             fov_mm = float(self.phantom_size_spin.value())
             volume, spacing = build_demo_volume(
-                self.phantom_combo.currentText(), shape, fov_mm, fov_mm
+                self.phantom_combo.currentText(), shape, fov_mm,
+                params=self._phantom_params()
             )
         except Exception as exc:
             self._error("模体生成失败：%s" % exc)
@@ -3940,9 +4502,14 @@ class MedSimMainWindow(QMainWindow):
 
     # ---------------------------- 能谱仿真 ----------------------------
     def generate_spectrum(self):
+        display, thickness, description = self._filter_settings()
+        filter_text = ("无附加滤过" if display == "无滤过"
+                       else "%s %.2f mm" % (display, thickness))
         try:
             energy, counts = spectrum_curve(
-                float(self.kv_spin.value()), self.filter_combo.currentText()
+                float(self.kv_spin.value()),
+                filter_material=display,
+                filter_thickness_mm=thickness,
             )
         except Exception as exc:
             self._error("能谱计算失败：%s" % exc)
@@ -3952,14 +4519,14 @@ class MedSimMainWindow(QMainWindow):
         stats = spectrum_statistics(energy, counts)
         image = plot_curve_image(
             energy, counts,
-            title="%.0f kVp / %s" % (float(self.kv_spin.value()),
-                                     self.filter_combo.currentText()),
+            title="%.0f kVp / %s"
+                  % (float(self.kv_spin.value()), filter_text),
         )
         self._show_qimage(image)
         self._add_layer("能谱曲线")
         self.status_bar.showMessage(
-            "能谱计算完成：平均能量 %.1f keV，能量点 %d 个"
-            % (stats["mean_kev"], len(energy))
+            "能谱计算完成：平均能量 %.1f keV，能量点 %d 个；%s"
+            % (stats["mean_kev"], len(energy), description)
         )
 
     def run_spectral_drr(self):
@@ -3977,16 +4544,22 @@ class MedSimMainWindow(QMainWindow):
             width, height = self._output_size()
             pixel_x, pixel_y, offset_x, offset_y = self._drr_detector_params()
             detector = None if pixel_x is None else (pixel_x, pixel_y)
+            display, thickness, _ = self._filter_settings()
+            detector_rx, detector_ry, detector_rz = self._detector_rotation()
             image, pixel_mm = spectral_drr(
                 volume, spacing,
                 float(self.angle_spin.value()),
                 float(self.kv_spin.value()),
-                self.filter_combo.currentText(),
+                display,
                 float(self.ssd_spin.value()),
                 float(self.sid_spin.value()),
                 width, height,
                 detector_pixel_mm=detector,
                 offset_x_mm=offset_x, offset_y_mm=offset_y,
+                filter_material=display,
+                filter_thickness_mm=thickness,
+                detector_rx=detector_rx, detector_ry=detector_ry,
+                detector_rz=detector_rz,
             )
         except Exception as exc:
             QApplication.restoreOverrideCursor()
@@ -4005,9 +4578,13 @@ class MedSimMainWindow(QMainWindow):
         self._add_layer("能谱DRR影像")
         self.carm_view.set_detector_image(image)
         self.status_bar.showMessage(
-            "能谱DRR完成：%d×%d px，%.0f kVp / %s，像素 %.3f×%.3f mm"
+            "能谱DRR完成：%d×%d px，%.0f kVp / %s，像素 %.3f×%.3f mm，"
+            "探测器姿态 RX %.1f° RY %.1f° RZ %.1f°"
             % (width, height, float(self.kv_spin.value()),
-               self.filter_combo.currentText(), pixel_mm[0], pixel_mm[1])
+               "无附加滤过" if display == "无滤过"
+               else "%s %.2f mm" % (display, thickness),
+               pixel_mm[0], pixel_mm[1],
+               detector_rx, detector_ry, detector_rz)
         )
 
 
@@ -4134,6 +4711,7 @@ class MedSimMainWindow(QMainWindow):
                 volume, spacing, iso,
                 max_dim=recon_limit,
                 smooth=bool(self.smooth_check.isChecked()),
+                solidify=bool(self.recon_solid_check.isChecked()),
             )
         except Exception as exc:
             QApplication.restoreOverrideCursor()
@@ -4206,6 +4784,7 @@ class MedSimMainWindow(QMainWindow):
                         volume, spacing, float(self.recon_thresh.value()),
                         max_dim=limit,
                         smooth=bool(self.smooth_check.isChecked()),
+                        solidify=bool(self.recon_solid_check.isChecked()),
                     )
                     self.recon_mesh = (verts, faces, normals)
                 write_binary_stl(path, self.recon_mesh[0], self.recon_mesh[1])
@@ -4287,6 +4866,9 @@ class MedSimMainWindow(QMainWindow):
             "ssd": self.ssd_spin.value(),
             "sid": self.sid_spin.value(),
             "angle": self.angle_spin.value(),
+            "drr_detector_rx": self.detector_rx_spin.value(),
+            "drr_detector_ry": self.detector_ry_spin.value(),
+            "drr_detector_rz": self.detector_rz_spin.value(),
             "drr_width": self.drr_width_spin.value(),
             "drr_height": self.drr_height_spin.value(),
             "drr_pixel_x": self.drr_pixel_x_spin.value(),
@@ -4297,17 +4879,28 @@ class MedSimMainWindow(QMainWindow):
             "angle_count": self.angle_count_spin.value(),
             "phantom": self.phantom_combo.currentText(),
             "phantom_size": self.phantom_size_spin.value(),
-            "volume_res": self.volume_res_combo.currentText(),
+            "phantom_dx": self.phantom_dx_spin.value(),
+            "phantom_dy": self.phantom_dy_spin.value(),
+            "phantom_dz": self.phantom_dz_spin.value(),
+            "phantom_rotation": self.phantom_rotation_spin.value(),
+            "phantom_feature": self.phantom_feature_spin.value(),
+            "phantom_bone_hu": self.phantom_bone_spin.value(),
+            "phantom_soft_hu": self.phantom_soft_spin.value(),
+            "phantom_nx": self.phantom_nx_spin.value(),
+            "phantom_ny": self.phantom_ny_spin.value(),
+            "phantom_nz": self.phantom_nz_spin.value(),
             "kvp": self.kv_spin.value(),
             "filtration": self.filter_combo.currentText(),
+            "filter_thickness": self.filter_thickness_spin.value(),
             "seg_mode": self.seg_mode_combo.currentText(),
             "seg_method": self.seg_method_combo.currentText(),
             "seg_threshold": self.thresh_min.value(),
             "recon_method": self.recon_method.currentText(),
             "recon_threshold": self.recon_thresh.value(),
-            "recon_res": self.recon_res_combo.currentText(),
+            "recon_limit": self.recon_limit_spin.value(),
             "recon_shape": self.recon_shape_edit.text(),
             "recon_spacing": self.recon_spacing_edit.text(),
+            "recon_solid": self.recon_solid_check.isChecked(),
             "mpr_window": self.mpr_window_spin.value(),
             "mpr_level": self.mpr_level_spin.value(),
             "oblique_rx": self.oblique_rx_slider.value(),
@@ -4324,6 +4917,9 @@ class MedSimMainWindow(QMainWindow):
             (self.ssd_spin, "ssd", float),
             (self.sid_spin, "sid", float),
             (self.angle_spin, "angle", float),
+            (self.detector_rx_spin, "drr_detector_rx", float),
+            (self.detector_ry_spin, "drr_detector_ry", float),
+            (self.detector_rz_spin, "drr_detector_rz", float),
             (self.drr_width_spin, "drr_width", int),
             (self.drr_height_spin, "drr_height", int),
             (self.drr_pixel_x_spin, "drr_pixel_x", float),
@@ -4332,9 +4928,21 @@ class MedSimMainWindow(QMainWindow):
             (self.drr_offset_y_spin, "drr_offset_y", float),
             (self.angle_count_spin, "angle_count", int),
             (self.phantom_size_spin, "phantom_size", float),
+            (self.phantom_dx_spin, "phantom_dx", float),
+            (self.phantom_dy_spin, "phantom_dy", float),
+            (self.phantom_dz_spin, "phantom_dz", float),
+            (self.phantom_rotation_spin, "phantom_rotation", float),
+            (self.phantom_feature_spin, "phantom_feature", float),
+            (self.phantom_bone_spin, "phantom_bone_hu", float),
+            (self.phantom_soft_spin, "phantom_soft_hu", float),
+            (self.phantom_nx_spin, "phantom_nx", int),
+            (self.phantom_ny_spin, "phantom_ny", int),
+            (self.phantom_nz_spin, "phantom_nz", int),
             (self.kv_spin, "kvp", float),
+            (self.filter_thickness_spin, "filter_thickness", float),
             (self.thresh_min, "seg_threshold", float),
             (self.recon_thresh, "recon_threshold", float),
+            (self.recon_limit_spin, "recon_limit", int),
             (self.mpr_window_spin, "mpr_window", int),
             (self.mpr_level_spin, "mpr_level", int),
             (self.oblique_rx_slider, "oblique_rx", int),
@@ -4347,16 +4955,25 @@ class MedSimMainWindow(QMainWindow):
                 widget.setValue(caster(params[key]))
         combos = (
             (self.phantom_combo, "phantom"),
-            (self.volume_res_combo, "volume_res"),
             (self.filter_combo, "filtration"),
             (self.seg_mode_combo, "seg_mode"),
             (self.seg_method_combo, "seg_method"),
             (self.recon_method, "recon_method"),
-            (self.recon_res_combo, "recon_res"),
         )
         for widget, key in combos:
             if key in params:
-                widget.setCurrentText(str(params[key]))
+                text = str(params[key])
+                if key == "filtration":
+                    old_filters = {
+                        "铝滤过 1mm": ("铝 Al", 1.0),
+                        "铜滤过 0.5mm": ("铜 Cu", 0.5),
+                        "铝+铜复合滤过": ("铝 Al", 1.0),
+                    }
+                    if text in old_filters:
+                        text, old_thickness = old_filters[text]
+                        if "filter_thickness" not in params:
+                            self.filter_thickness_spin.setValue(old_thickness)
+                widget.setCurrentText(text)
         edits = (
             (self.recon_shape_edit, "recon_shape"),
             (self.recon_spacing_edit, "recon_spacing"),
@@ -4366,6 +4983,8 @@ class MedSimMainWindow(QMainWindow):
                 widget.setText(str(params[key]))
         if "smooth" in params:
             self.smooth_check.setChecked(bool(params["smooth"]))
+        if "recon_solid" in params:
+            self.recon_solid_check.setChecked(bool(params["recon_solid"]))
         if "drr_auto_spacing" in params:
             self.drr_auto_spacing_check.setChecked(bool(params["drr_auto_spacing"]))
 
