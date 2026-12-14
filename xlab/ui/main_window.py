@@ -2189,7 +2189,7 @@ class MedSimMainWindow(QMainWindow):
 
     def _dictionary_status_text(self):
         if self.denoise_dictionary is None:
-            return "未加载（自动从体数据构建字典）"
+            return "未加载（自动生成 4×4×4 DCT 字典）"
         return "%s %s" % (self._dictionary_name or "已加载",
                           tuple(int(v) for v in self.denoise_dictionary.shape))
 

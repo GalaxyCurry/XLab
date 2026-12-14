@@ -1,5 +1,6 @@
 {
     "python-envs.defaultEnvManager": "ms-python.python:conda",
     "python-envs.defaultPackageManager": "ms-python.python:conda",
-    "python.defaultInterpreterPath": "D:\\Anaconda\\envs\\xlab\\python.exe"
+    "python.defaultInterpreterPath": "D:\\Anaconda\\envs\\xlab\\python.exe",
+    "cmake.sourceDirectory": "F:/DRR/XLab/src"
 }
