@@ -2,6 +2,7 @@
 """XLab 主窗口。"""
 import json
 import os
+import time
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
@@ -11,17 +12,17 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDockWidget, QDoubleSpinBox, QFileDialog,
-    QFrame, QGraphicsEllipseItem, QGraphicsLineItem, QGraphicsScene,
-    QGraphicsSimpleTextItem, QGraphicsView, QGridLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMessageBox, QProgressBar, QPushButton, QSlider, QSpinBox,
-    QSplitter, QStatusBar, QTabWidget, QToolBar, QVBoxLayout, QWidget,
+    QFormLayout, QFrame, QGraphicsEllipseItem, QGraphicsLineItem,
+    QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView, QGridLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider,
+    QSpinBox, QSplitter, QStatusBar, QTabWidget, QToolBar, QVBoxLayout, QWidget,
 )
 
 from ..deps import *
 from ..cbct import (
-    FDK_FILTER_KERNELS, FDK_SCAN_MODES, FDK_POSTPROCESS_METHODS,
-    FDK_MAR_METHODS, FDKConfig, fdk_reconstruct,
+    FDK_FILTER_KERNELS, FDK_SCAN_MODES, FDK_MAR_METHODS, FDKConfig,
+    fdk_reconstruct,
 )
 from ..constants import *
 from ..utils import *
@@ -34,6 +35,13 @@ from ..reconstruction import *
 from ..plotting import *
 from ..spectrum import _FILTER_MATERIALS, _FILTER_SPECS, _FILTERS
 from ..threads import *
+from ..denoising import (
+    DENOISE_ALGORITHMS, DENOISE_METHODS, denoise_volume,
+)
+from ..screw_detection import (
+    SCREW_METHODS, SCREW_METHOD_KEYS, ScrewDetectionConfig,
+    ScrewDetectionResult, detect_screws,
+)
 from ..widgets.carm_view import CArmView
 from ..widgets.slice_view import SliceView
 from ..widgets.oblique_view import ObliqueView
@@ -45,7 +53,7 @@ class MedSimMainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("XLAB")
-        self.resize(1440, 900)
+        self.resize(1680, 980)
 
         # 全局数据
         self.current_ct = None        # 三维 CT 数据 (z, y, x), 单位 HU
@@ -65,6 +73,19 @@ class MedSimMainWindow(QMainWindow):
         self._path_pick_mode = False
         self._path_points = []
         self._batch_thread = None
+        # 三维后处理状态
+        self.denoised_volume = None       # 降噪结果
+        self.denoised_spacing = None
+        self.denoise_source_volume = None  # 降噪时使用的原始数组引用
+        self.denoise_source_key = "original"
+        self.denoise_method = ""
+        self.denoise_enabled = False      # 三视图/三维是否显示降噪结果
+        self.prior_volume = None          # 先验双边滤波的先验数据
+        self.denoise_dictionary = None    # 字典去噪的 4D 字典
+        self._prior_name = ""
+        self._dictionary_name = ""
+        self.denoise_param_widgets = {}
+        self.screw_result = None
         self.presets_path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(
                 os.path.abspath(__file__)))), "presets.json"
@@ -75,6 +96,8 @@ class MedSimMainWindow(QMainWindow):
         self._create_central_view()
         self._create_left_dock()
         self._create_right_dock()
+        self.resizeDocks([self.left_dock], [400], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.right_dock], [300], Qt.Orientation.Horizontal)
         self._create_status_bar()
 
         self.ssd_spin.valueChanged.connect(self._update_carm)
@@ -96,8 +119,7 @@ class MedSimMainWindow(QMainWindow):
         menu_bar = self.menuBar()
 
         file_menu = menu_bar.addMenu("文件")
-        self._add_action(file_menu, "导入DICOM序列", self.import_dicom)
-        self._add_action(file_menu, "导入NIfTI文件", self.import_nifti)
+        self._add_action(file_menu, "导入数据…", self.import_data)
         file_menu.addSeparator()
         self._add_action(file_menu, "导出影像/模型", self.export_result)
         self._add_action(file_menu, "批量导出DRR序列", self.batch_export_drr)
@@ -121,11 +143,11 @@ class MedSimMainWindow(QMainWindow):
         toolbar.setMovable(False)
         self.addToolBar(toolbar)
 
-        self._add_action(toolbar, "导入数据", self.import_dicom)
+        self._add_action(toolbar, "导入数据", self.import_data)
         toolbar.addSeparator()
         self._add_action(toolbar, "生成DRR", self.run_drr)
         self._add_action(toolbar, "三维重建", self.run_3d_recon)
-        self._add_action(toolbar, "骨骼分割", self.run_bone_seg)
+        self._add_action(toolbar, "骨骼分割", self.run_bone_seg3d)
         toolbar.addSeparator()
         self._add_action(toolbar, "导出结果", self.export_result)
 
@@ -214,23 +236,6 @@ class MedSimMainWindow(QMainWindow):
         panel_v = oblique_panel(self.oblique_path_v, "沿路径 2（v–路径）")
         panel_cross = oblique_panel(self.oblique_cross, "垂直路径（截面）")
 
-        help_panel = QWidget()
-        help_layout = QVBoxLayout(help_panel)
-        help_text = QLabel(
-            "路径 / 斜切三视图\n\n"
-            "1. 在左侧 MPR 面板点击“路径拾取（在视图中点两个点）”\n"
-            "2. 在任一视图点击植入路径起点 A、终点 B\n"
-            "3. 三视图会自动对齐到 A→B 方向\n\n"
-            "拖动视图旋转平面\n"
-            "滚轮沿平面法向翻层\n"
-            "单击移动三视图公共中心\n"
-            "RX/RY/RZ 滑块可微调角度"
-        )
-        help_text.setWordWrap(True)
-        help_text.setStyleSheet("color: #a8b0bc; padding: 12px;")
-        help_text.setAlignment(Qt.AlignmentFlag.AlignTop)
-        help_layout.addWidget(help_text)
-
         top_split = QSplitter(Qt.Orientation.Horizontal)
         top_split.addWidget(panel_u)
         top_split.addWidget(panel_v)
@@ -238,8 +243,7 @@ class MedSimMainWindow(QMainWindow):
 
         bottom_split = QSplitter(Qt.Orientation.Horizontal)
         bottom_split.addWidget(panel_cross)
-        bottom_split.addWidget(help_panel)
-        bottom_split.setSizes([500, 500])
+        bottom_split.setSizes([1000])
 
         oblique_splitter = QSplitter(Qt.Orientation.Vertical)
         oblique_splitter.addWidget(top_split)
@@ -250,7 +254,7 @@ class MedSimMainWindow(QMainWindow):
         oblique_layout = QVBoxLayout(oblique_widget)
         oblique_layout.setContentsMargins(0, 0, 0, 0)
         oblique_layout.addWidget(oblique_splitter, 1)
-        self.oblique_info_label = QLabel("路径 / 斜切三视图：拖动旋转，滚轮翻层，点击移动中心")
+        self.oblique_info_label = QLabel("路径 / 斜切三视图")
         self.oblique_info_label.setStyleSheet("color: #c8ced8; padding: 4px;")
         oblique_layout.addWidget(self.oblique_info_label)
         self.central_tabs.addTab(oblique_widget, "路径 / 斜切 MPR")
@@ -315,13 +319,45 @@ class MedSimMainWindow(QMainWindow):
                     label.setText(view.info_text())
 
     # ---------------------------- 三视图联动 ----------------------------
+    def _postprocess_target(self):
+        """返回三维后处理目标：(source_key, 体数据, 间距)。"""
+        use_recon = (hasattr(self, "post_target_combo")
+                     and self.post_target_combo.currentText() == "重建后数据")
+        if use_recon and self.mpr_recon_volume is not None:
+            spacing = self.mpr_recon_spacing or self.ct_spacing
+            return "recon", self.mpr_recon_volume, spacing
+        return "original", self.current_ct, self.ct_spacing
+
+    def _using_recon_data(self):
+        return (hasattr(self, "post_target_combo")
+                and self.post_target_combo.currentText() == "重建后数据"
+                and self.mpr_recon_volume is not None)
+
+    def _denoise_applied_to(self, volume):
+        """降噪开关打开且结果与当前体数据匹配时返回 True。"""
+        return (self.denoise_enabled
+                and self.denoised_volume is not None
+                and volume is not None
+                and self.denoise_source_volume is volume
+                and self.denoised_volume.shape == volume.shape)
+
+    def _active_volume(self):
+        """三视图 / 三维渲染实际使用的体数据（应用降噪开关）。"""
+        _, volume, spacing = self._postprocess_target()
+        if self._denoise_applied_to(volume):
+            return self.denoised_volume, spacing
+        return volume, spacing
+
     def _mpr_volume(self):
         """返回 MPR 使用的体数据、间距与叠加分割。"""
-        if (hasattr(self, "mpr_use_recon_check")
-                and self.mpr_use_recon_check.isChecked()
-                and self.mpr_recon_volume is not None):
-            return self.mpr_recon_volume, self.mpr_recon_spacing, None
-        return self.current_ct, self.ct_spacing, self.current_seg3d
+        _, volume, spacing = self._postprocess_target()
+        overlay = self.current_seg3d
+        if self._denoise_applied_to(volume):
+            volume = self.denoised_volume
+        if overlay is not None and (volume is None
+                                    or np.shape(overlay) != np.shape(volume)):
+            overlay = None
+        return volume, spacing, overlay
 
     def _default_slice_cursor(self):
         if self.current_ct is None:
@@ -362,6 +398,7 @@ class MedSimMainWindow(QMainWindow):
                 view.rotation = np.eye(3)
                 view.display_rotation = np.eye(3)
                 view.oblique = False
+                view.oblique_center = None
                 view.offset_mm = 0.0
                 view.setVisible(True)
             self._sync_angle_sliders_from_rotation()
@@ -369,6 +406,8 @@ class MedSimMainWindow(QMainWindow):
         if reset or self._slice_cursor is None:
             self._slice_cursor = self._default_slice_cursor()
         self._apply_slice_cursor()
+        if reset:
+            self._recenter_oblique_views()
         self.central_tabs.setCurrentIndex(0)
 
     def _set_slice_cursor(self, z, y, x):
@@ -444,7 +483,8 @@ class MedSimMainWindow(QMainWindow):
                  "sagittal": "path_v"}.get(orientation, "cross")
         active = next((v for v in self.slice_views
                        if v.orientation == orientation), None)
-        local_alpha = float(delta) if plane == "path_u" else -float(delta)
+        # 图像行方向沿 +row_axis 后，屏幕转角与旋转方向的对应关系与原约定相反
+        local_alpha = -float(delta) if plane == "path_u" else float(delta)
         if active is not None:
             if plane == "path_u":
                 cancel = rotation_from_euler((0.0, -local_alpha, 0.0))
@@ -502,6 +542,7 @@ class MedSimMainWindow(QMainWindow):
         self._sync_angle_sliders_from_rotation()
         self._slice_cursor = self._default_slice_cursor()
         self._apply_slice_cursor()
+        self._recenter_oblique_views()
         self.central_tabs.setCurrentIndex(0)
         self.status_bar.showMessage("三视图已重置到中心层面（正交方向）")
 
@@ -512,14 +553,14 @@ class MedSimMainWindow(QMainWindow):
         dock = QDockWidget("功能面板", self)
         dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea)
         dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable)
-        dock.setMinimumWidth(320)
+        dock.setMinimumWidth(400)
 
         self.tab_widget = QTabWidget()
         self.tab_widget.addTab(self._tab_drr(), "DRR成像")
         self.tab_widget.addTab(self._tab_phantom(), "模体仿真")
         self.tab_widget.addTab(self._tab_spectrum(), "能谱仿真")
-        self.tab_widget.addTab(self._tab_segment(), "图像分割")
         self.tab_widget.addTab(self._tab_3d(), "三维重建")
+        self.tab_widget.addTab(self._tab_postprocess(), "三维后处理")
         self.tab_widget.addTab(self._tab_mpr(), "MPR 多平面")
 
         dock.setWidget(self.tab_widget)
@@ -547,19 +588,11 @@ class MedSimMainWindow(QMainWindow):
 
     # --- DRR成像选项卡 ---
     def _tab_drr(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         widget = QWidget()
         layout = QVBoxLayout(widget)
-
-        data_group = QGroupBox("数据导入")
-        data_layout = QVBoxLayout()
-        btn_dicom = QPushButton("导入 DICOM 序列")
-        btn_dicom.clicked.connect(self.import_dicom)
-        btn_nifti = QPushButton("导入 NIfTI 文件")
-        btn_nifti.clicked.connect(self.import_nifti)
-        data_layout.addWidget(btn_dicom)
-        data_layout.addWidget(btn_nifti)
-        data_group.setLayout(data_layout)
-        layout.addWidget(data_group)
 
         geo_group = QGroupBox("成像几何参数")
         geo_layout = QVBoxLayout()
@@ -585,10 +618,6 @@ class MedSimMainWindow(QMainWindow):
         detector_grid.addWidget(QLabel("探测器 RZ:"), 2, 0)
         detector_grid.addWidget(self.detector_rz_spin, 2, 1)
         geo_layout.addLayout(detector_grid)
-        detector_hint = QLabel("探测器姿态绕等中心旋转；先机架 Z，再叠加 RX→RY→RZ。")
-        detector_hint.setWordWrap(True)
-        detector_hint.setStyleSheet("color: #788;")
-        geo_layout.addWidget(detector_hint)
         geo_group.setLayout(geo_layout)
         layout.addWidget(geo_group)
 
@@ -622,7 +651,7 @@ class MedSimMainWindow(QMainWindow):
         offset_row.addWidget(self.drr_offset_y_spin)
         img_layout.addLayout(offset_row)
 
-        self.drr_auto_spacing_check = QCheckBox("自动像素间距（铺满视场）")
+        self.drr_auto_spacing_check = QCheckBox("自动像素间距")
         self.drr_auto_spacing_check.setChecked(True)
         self.drr_auto_spacing_check.toggled.connect(self._update_drr_spacing_enabled)
         img_layout.addWidget(self.drr_auto_spacing_check)
@@ -632,7 +661,7 @@ class MedSimMainWindow(QMainWindow):
         self.angle_count_spin.setRange(3, 360)
         self.angle_count_spin.setValue(60)
         self.angle_count_spin.setSuffix(" 张")
-        img_layout.addWidget(QLabel("批量角度数 (-90° ~ +90°):"))
+        img_layout.addWidget(QLabel("批量角度数:"))
         img_layout.addWidget(self.angle_count_spin)
         img_group.setLayout(img_layout)
         layout.addWidget(img_group)
@@ -646,8 +675,25 @@ class MedSimMainWindow(QMainWindow):
         btn_batch.clicked.connect(self.batch_drr)
         layout.addWidget(btn_batch)
 
+        seg_group = QGroupBox("二维分割")
+        seg_layout = QVBoxLayout()
+        self.seg2d_method_combo = QComboBox()
+        self.seg2d_method_combo.addItems(
+            ["阈值分割", "区域生长", "深度学习模型", "手动勾画"])
+        seg_layout.addWidget(QLabel("二维分割算法:"))
+        seg_layout.addWidget(self.seg2d_method_combo)
+        btn_seg2d = QPushButton("执行二维分割")
+        btn_seg2d.clicked.connect(self.run_bone_seg2d)
+        seg_layout.addWidget(btn_seg2d)
+        btn_refine2d = QPushButton("二维分割结果后处理")
+        btn_refine2d.clicked.connect(self.refine_segment2d)
+        seg_layout.addWidget(btn_refine2d)
+        seg_group.setLayout(seg_layout)
+        layout.addWidget(seg_group)
+
         layout.addStretch()
-        return widget
+        scroll.setWidget(widget)
+        return scroll
 
     # --- 模体仿真选项卡 ---
     def _tab_phantom(self):
@@ -712,11 +758,6 @@ class MedSimMainWindow(QMainWindow):
             resolution_row.addWidget(spin)
         param_layout.addLayout(resolution_row)
 
-        hint = QLabel("Shepp-Logan 使用 X/Y/Z 尺寸缩放标准头部；Catphan/"
-                      "骨盆/水模/自定义模体使用这些尺寸生成椭球体。")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #788;")
-        param_layout.addWidget(hint)
         param_group.setLayout(param_layout)
         layout.addWidget(param_group)
 
@@ -774,54 +815,145 @@ class MedSimMainWindow(QMainWindow):
 
 
 
-    # --- 图像分割选项卡 ---
-    def _tab_segment(self):
+    # --- 三维后处理选项卡 ---
+    def _tab_postprocess(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
         widget = QWidget()
         layout = QVBoxLayout(widget)
 
-        mode_group = QGroupBox("分割模式")
-        mode_layout = QVBoxLayout()
-        self.seg_mode_combo = QComboBox()
-        self.seg_mode_combo.addItems(["二维X光骨骼分割", "三维CT骨组织分割"])
-        mode_layout.addWidget(self.seg_mode_combo)
-        mode_group.setLayout(mode_layout)
-        layout.addWidget(mode_group)
+        target_group = QGroupBox("处理对象")
+        target_layout = QVBoxLayout()
+        target_layout.addWidget(
+            QLabel("降噪 / 三维分割 / 螺钉识别的输入数据："))
+        self.post_target_combo = QComboBox()
+        self.post_target_combo.addItems(["原始/导入数据", "重建后数据"])
+        target_layout.addWidget(self.post_target_combo)
+        self.post_target_hint = QLabel("")
+        self.post_target_hint.setWordWrap(True)
+        self.post_target_hint.setStyleSheet("color: #788;")
+        target_layout.addWidget(self.post_target_hint)
+        target_group.setLayout(target_layout)
+        layout.addWidget(target_group)
 
-        method_group = QGroupBox("分割算法")
-        method_layout = QVBoxLayout()
-        self.seg_method_combo = QComboBox()
-        self.seg_method_combo.addItems(["阈值分割", "区域生长", "深度学习模型", "手动勾画"])
-        method_layout.addWidget(self.seg_method_combo)
-        method_group.setLayout(method_layout)
-        layout.addWidget(method_group)
+        denoise_group = QGroupBox("降噪")
+        denoise_layout = QVBoxLayout()
+        self.denoise_enable_check = QCheckBox("启用降噪")
+        self.denoise_enable_check.toggled.connect(self._on_denoise_toggled)
+        denoise_layout.addWidget(self.denoise_enable_check)
+        denoise_layout.addWidget(QLabel("降噪算法:"))
+        self.denoise_combo = QComboBox()
+        self.denoise_combo.addItems(DENOISE_METHODS)
+        denoise_layout.addWidget(self.denoise_combo)
+        self.denoise_param_container = QWidget()
+        self.denoise_param_layout = QFormLayout(self.denoise_param_container)
+        self.denoise_param_layout.setContentsMargins(0, 0, 0, 0)
+        self.denoise_param_layout.setLabelAlignment(
+            Qt.AlignmentFlag.AlignRight)
+        denoise_layout.addWidget(self.denoise_param_container)
+        btn_denoise = QPushButton("执行降噪")
+        btn_denoise.setStyleSheet(
+            "QPushButton { padding: 8px; font-weight: bold; }")
+        btn_denoise.clicked.connect(self.run_denoise)
+        denoise_layout.addWidget(btn_denoise)
+        btn_clear_denoise = QPushButton("恢复原数据（清除降噪结果）")
+        btn_clear_denoise.clicked.connect(self.clear_denoise)
+        denoise_layout.addWidget(btn_clear_denoise)
+        self.denoise_status_label = QLabel("当前：未执行降噪")
+        self.denoise_status_label.setWordWrap(True)
+        self.denoise_status_label.setStyleSheet("color: #788;")
+        denoise_layout.addWidget(self.denoise_status_label)
+        denoise_group.setLayout(denoise_layout)
+        layout.addWidget(denoise_group)
 
-        thresh_group = QGroupBox("阈值参数")
-        thresh_layout = QVBoxLayout()
-        self.thresh_min = self._spin(-1000, 3000, 200, " HU", 10.0, 0)
-        thresh_layout.addWidget(QLabel("骨阈值下限:"))
-        thresh_layout.addWidget(self.thresh_min)
-        thresh_group.setLayout(thresh_layout)
-        layout.addWidget(thresh_group)
+        seg_group = QGroupBox("三维分割")
+        seg_layout = QVBoxLayout()
+        self.seg3d_method_combo = QComboBox()
+        self.seg3d_method_combo.addItems(
+            ["阈值分割", "区域生长", "深度学习模型", "手动勾画"])
+        seg_layout.addWidget(QLabel("三维分割算法:"))
+        seg_layout.addWidget(self.seg3d_method_combo)
+        self.thresh3d_min = self._spin(-1000, 3000, 200, " HU", 10.0, 0)
+        seg_layout.addWidget(QLabel("骨阈值下限:"))
+        seg_layout.addWidget(self.thresh3d_min)
+        btn_seg3d = QPushButton("执行三维分割")
+        btn_seg3d.setStyleSheet(
+            "QPushButton { padding: 8px; font-weight: bold; }")
+        btn_seg3d.clicked.connect(self.run_bone_seg3d)
+        seg_layout.addWidget(btn_seg3d)
+        btn_refine3d = QPushButton("三维分割结果后处理")
+        btn_refine3d.clicked.connect(self.refine_segment3d)
+        seg_layout.addWidget(btn_refine3d)
+        seg_group.setLayout(seg_layout)
+        layout.addWidget(seg_group)
 
-        btn_seg = QPushButton("执行骨骼分割")
-        btn_seg.setStyleSheet("QPushButton { padding: 10px; font-weight: bold; }")
-        btn_seg.clicked.connect(self.run_bone_seg)
-        layout.addWidget(btn_seg)
-
-        btn_refine = QPushButton("分割结果后处理")
-        btn_refine.clicked.connect(self.refine_segment)
-        layout.addWidget(btn_refine)
+        screw_group = QGroupBox("螺钉识别")
+        screw_layout = QVBoxLayout()
+        self.screw_method_combo = QComboBox()
+        self.screw_method_combo.addItems(list(SCREW_METHODS))
+        screw_layout.addWidget(QLabel("识别方法:"))
+        screw_layout.addWidget(self.screw_method_combo)
+        self.screw_threshold_spin = self._spin(-1000, 5000, 800, " HU", 10.0, 0)
+        screw_layout.addWidget(QLabel("金属阈值:"))
+        screw_layout.addWidget(self.screw_threshold_spin)
+        self.screw_min_length_spin = self._spin(1.0, 200.0, 10.0, " mm", 1.0, 1)
+        screw_layout.addWidget(QLabel("螺钉最小长度:"))
+        screw_layout.addWidget(self.screw_min_length_spin)
+        btn_screw = QPushButton("执行螺钉识别")
+        btn_screw.setStyleSheet(
+            "QPushButton { padding: 8px; font-weight: bold; }")
+        btn_screw.clicked.connect(self.run_screw_detection)
+        screw_layout.addWidget(btn_screw)
+        screw_group.setLayout(screw_layout)
+        layout.addWidget(screw_group)
 
         layout.addStretch()
-        return widget
+        self.denoise_combo.currentTextChanged.connect(
+            self._rebuild_denoise_param_widgets)
+        self.post_target_combo.currentTextChanged.connect(
+            self._on_post_target_changed)
+        self._rebuild_denoise_param_widgets()
+        self._update_post_target_hint()
+        self._update_denoise_status()
+
+        scroll.setWidget(widget)
+        return scroll
+
+    # --- 三维后处理：降噪参数与状态 ---
+    def _on_post_target_changed(self, *_):
+        self._update_post_target_hint()
+        self._update_denoise_status()
+        if self.current_ct is not None:
+            self._update_slice_views(reset=True)
+
+    def _update_post_target_hint(self):
+        if not hasattr(self, "post_target_hint"):
+            return
+        source, volume, spacing = self._postprocess_target()
+        if volume is None:
+            if source == "recon":
+                self.post_target_hint.setText("当前没有重建后数据")
+            else:
+                self.post_target_hint.setText("当前没有体数据")
+            return
+        name = "重建后数据" if source == "recon" else "原始/导入数据"
+        self.post_target_hint.setText(
+            "当前使用%s：%d×%d×%d，体素 %.2f×%.2f×%.2f mm"
+            % (name, volume.shape[2], volume.shape[1], volume.shape[0],
+               spacing[2], spacing[1], spacing[0]))
 
     # --- 三维重建选项卡 ---
     def _tab_3d(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         widget = QWidget()
         layout = QVBoxLayout(widget)
 
         # 1) 重建参数：FDK 锥形束参数 + 输出网格
-        recon_group = QGroupBox("重建参数（锥形束 FDK）")
+        recon_group = QGroupBox("重建参数")
         recon_layout = QVBoxLayout()
 
         self.fdk_kernel_combo = QComboBox()
@@ -835,35 +967,22 @@ class MedSimMainWindow(QMainWindow):
         recon_layout.addWidget(QLabel("扫描模式:"))
         recon_layout.addWidget(self.fdk_scan_combo)
 
-        self.fdk_mar_check = QCheckBox("开启 MAR（金属伪影校正）")
+        self.fdk_mar_check = QCheckBox("开启 MAR")
         recon_layout.addWidget(self.fdk_mar_check)
 
-        denoise_row = QHBoxLayout()
-        denoise_row.addWidget(QLabel("降噪后处理:"))
-        self.fdk_denoise_combo = QComboBox()
-        self.fdk_denoise_combo.addItems(FDK_POSTPROCESS_METHODS)
-        denoise_row.addWidget(self.fdk_denoise_combo, 1)
-        denoise_row.addWidget(QLabel("强度:"))
-        self.fdk_denoise_strength_spin = self._spin(0, 10, 1.0, "", 0.5, 1)
-        denoise_row.addWidget(self.fdk_denoise_strength_spin)
-        recon_layout.addLayout(denoise_row)
-
         self.recon_limit_spin = self._int_spin(16, 4096, 128, " 体素", 16)
-        recon_layout.addWidget(QLabel("重建体素上限（可自行输入，实际不超过原始）:"))
+        recon_layout.addWidget(QLabel("重建体素上限:"))
         recon_layout.addWidget(self.recon_limit_spin)
 
         self.recon_shape_edit = QLineEdit("")
         self.recon_shape_edit.setPlaceholderText("X×Y×Z，留空=原始分辨率")
-        recon_layout.addWidget(QLabel("输出分辨率 X×Y×Z（留空=原始）:"))
+        recon_layout.addWidget(QLabel("输出分辨率 X×Y×Z:"))
         recon_layout.addWidget(self.recon_shape_edit)
 
         self.recon_spacing_edit = QLineEdit("")
         self.recon_spacing_edit.setPlaceholderText("X×Y×Z mm，留空=原始间距")
-        recon_layout.addWidget(QLabel("输出体素间距 X×Y×Z (mm，留空=原始):"))
+        recon_layout.addWidget(QLabel("输出体素间距 X×Y×Z (mm):"))
         recon_layout.addWidget(self.recon_spacing_edit)
-        grid_hint = QLabel("提示：分辨率 × 间距共同决定重建视场。")
-        grid_hint.setStyleSheet("color: #888;")
-        recon_layout.addWidget(grid_hint)
 
         fdk_button = QPushButton("执行 FDK 重建")
         fdk_button.setStyleSheet("QPushButton { padding: 8px; font-weight: bold; }")
@@ -889,7 +1008,7 @@ class MedSimMainWindow(QMainWindow):
         render_layout.addWidget(QLabel("等值面 / 骨阈值:"))
         render_layout.addWidget(self.recon_thresh)
 
-        window_group = QGroupBox("窗宽 / 窗位（作用于三视图、斜切面与三维体渲染）")
+        window_group = QGroupBox("窗宽 / 窗位")
         window_layout = QVBoxLayout()
         self.window_preset_combo = QComboBox()
         self.window_preset_combo.addItems(["组织窗", "骨窗", "肺窗", "自定义"])
@@ -923,7 +1042,7 @@ class MedSimMainWindow(QMainWindow):
         self.smooth_check = QCheckBox("启用表面平滑")
         self.smooth_check.setChecked(True)
         render_layout.addWidget(self.smooth_check)
-        self.recon_solid_check = QCheckBox("闭合内部空腔（推荐骨骼 / 颅骨）")
+        self.recon_solid_check = QCheckBox("闭合内部空腔")
         self.recon_solid_check.setChecked(True)
         self.recon_solid_check.setToolTip(
             "填充封闭的骨内空腔后再做高斯平滑，得到连续的单层外表面，"
@@ -943,7 +1062,8 @@ class MedSimMainWindow(QMainWindow):
             self._on_window_preset_changed)
 
         layout.addStretch()
-        return widget
+        scroll.setWidget(widget)
+        return scroll
 
     # --- MPR 多平面选项卡 ---
     def _tab_mpr(self):
@@ -965,24 +1085,9 @@ class MedSimMainWindow(QMainWindow):
         nav_group.setLayout(nav_layout)
         layout.addWidget(nav_group)
 
-        self.mpr_use_recon_check = QCheckBox(
-            "MPR 使用三维重建数据（输出分辨率/间距）"
-        )
-        self.mpr_use_recon_check.toggled.connect(
-            lambda _checked: self._update_slice_views(reset=True)
-        )
-        layout.addWidget(self.mpr_use_recon_check)
-
         oblique_group = QGroupBox("任意角度斜切面")
         oblique_layout = QVBoxLayout()
-        rotate_hint = QLabel(
-            "提示：三视图中的黄色圆点可拖动旋转十字线，三视图同步倾斜；"
-            "重置三视图恢复正交。"
-        )
-        rotate_hint.setWordWrap(True)
-        rotate_hint.setStyleSheet("color: #788;")
-        oblique_layout.addWidget(rotate_hint)
-        reset_rotation_button = QPushButton("恢复正交方向（不改变中心）")
+        reset_rotation_button = QPushButton("恢复正交方向")
         reset_rotation_button.clicked.connect(self._reset_mpr_rotation)
         oblique_layout.addWidget(reset_rotation_button)
         self.oblique_rx_slider = QSlider(Qt.Orientation.Horizontal)
@@ -1015,7 +1120,7 @@ class MedSimMainWindow(QMainWindow):
         row.addWidget(self.oblique_offset_label)
         oblique_layout.addLayout(row)
 
-        self.path_pick_button = QPushButton("路径拾取（在视图中点两个点）")
+        self.path_pick_button = QPushButton("路径拾取")
         self.path_pick_button.setCheckable(True)
         self.path_pick_button.toggled.connect(self._set_path_pick_mode)
         oblique_layout.addWidget(self.path_pick_button)
@@ -1028,6 +1133,11 @@ class MedSimMainWindow(QMainWindow):
         self.path_clear_button.clicked.connect(self._clear_path_points)
         oblique_layout.addWidget(self.path_clear_button)
 
+        self.recenter_oblique_button = QPushButton("斜切视图重新居中")
+        self.recenter_oblique_button.clicked.connect(
+            self._recenter_oblique_views)
+        oblique_layout.addWidget(self.recenter_oblique_button)
+
         btn_oblique = QPushButton("查看路径 / 斜切三视图")
         btn_oblique.clicked.connect(
             lambda: self.central_tabs.setCurrentIndex(2)
@@ -1035,11 +1145,6 @@ class MedSimMainWindow(QMainWindow):
         oblique_layout.addWidget(btn_oblique)
         oblique_group.setLayout(oblique_layout)
         layout.addWidget(oblique_group)
-
-        hint = QLabel("滚轮可快速翻层，点击任一视图可定位；三个切面十字线联动。")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #888;")
-        layout.addWidget(hint)
 
         btn_reset = QPushButton("MPR 重置到中心")
         btn_reset.clicked.connect(self.reset_slice_views)
@@ -1063,7 +1168,7 @@ class MedSimMainWindow(QMainWindow):
         dock = QDockWidget("图层管理", self)
         dock.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea)
         dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable)
-        dock.setMinimumWidth(200)
+        dock.setMinimumWidth(260)
 
         self.layer_list = QListWidget()
         dock.setWidget(self.layer_list)
@@ -1081,7 +1186,7 @@ class MedSimMainWindow(QMainWindow):
                              Qt.Orientation.Vertical)
         self.resizeDocks([self.right_dock, self.carm_dock], [220, 380],
                          Qt.Orientation.Vertical)
-        self.resizeDocks([self.right_dock, self.carm_dock], [330, 330],
+        self.resizeDocks([self.right_dock, self.carm_dock], [300, 300],
                          Qt.Orientation.Horizontal)
 
     def _update_carm(self, *_):
@@ -1310,6 +1415,7 @@ class MedSimMainWindow(QMainWindow):
         y = int(round(center[1] / dy))
         x = int(round(center[0] / dx))
         self._set_slice_cursor(z, y, x)
+        self._recenter_oblique_views()
 
         self._path_pick_mode = False
         if hasattr(self, "path_pick_button"):
@@ -1323,6 +1429,16 @@ class MedSimMainWindow(QMainWindow):
             "已按路径对齐：方向 (%.2f, %.2f, %.2f)，中心 (z=%d, y=%d, x=%d)"
             % (direction[0], direction[1], direction[2], z, y, x)
         )
+
+    def _recenter_oblique_views(self, *_):
+        """把路径 / 斜切三视图重新居中到当前光标。"""
+        if not hasattr(self, "oblique_views"):
+            return
+        cursor = self._slice_cursor or self._default_slice_cursor()
+        if cursor is None:
+            return
+        for view in self.oblique_views:
+            view.recenter(cursor)
 
     def _update_mpr_controls(self):
         volume, _, _ = self._mpr_volume()
@@ -1354,7 +1470,7 @@ class MedSimMainWindow(QMainWindow):
 
         self.status_bar.addPermanentWidget(self.progress_bar)
         self.setStatusBar(self.status_bar)
-        self.status_bar.showMessage("就绪 | 可直接生成演示体模，或导入 DICOM / NIfTI 数据")
+        self.status_bar.showMessage("就绪")
 
 
 
@@ -1437,7 +1553,11 @@ class MedSimMainWindow(QMainWindow):
 
     def _prepare_recon_volume(self):
         """按界面设置重采样体数据，返回 (体数据, 间距, 重建体素上限)。"""
-        volume, spacing = self._ensure_ct()
+        _, volume, spacing = self._postprocess_target()
+        if volume is None:
+            volume, spacing = self._ensure_ct()
+        if self._denoise_applied_to(volume):
+            volume = self.denoised_volume
         shape, spacing_out = self._recon_target_grid()
         if shape is None and spacing_out is None:
             return volume, spacing, self._recon_limit()
@@ -1498,6 +1618,7 @@ class MedSimMainWindow(QMainWindow):
                 "未导入数据，已自动生成演示体模：%s" % self.phantom_combo.currentText()
             )
             self._add_layer("原始CT数据")
+            self._update_post_target_hint()
         return self.current_ct, self.ct_spacing
 
     def _error(self, message):
@@ -1556,6 +1677,23 @@ class MedSimMainWindow(QMainWindow):
 
 
     # ---------------------------- 数据导入 ----------------------------
+    def import_data(self):
+        """选择导入格式后打开对应的文件对话框。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("导入数据")
+        box.setText("请选择要导入的数据格式")
+        dicom_button = box.addButton("DICOM 序列",
+                                     QMessageBox.ButtonRole.AcceptRole)
+        nifti_button = box.addButton("NIfTI 文件",
+                                     QMessageBox.ButtonRole.ActionRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is dicom_button:
+            self.import_dicom()
+        elif clicked is nifti_button:
+            self.import_nifti()
+
     def import_dicom(self, folder=None):
         if isinstance(folder, bool):
             folder = None
@@ -1581,10 +1719,12 @@ class MedSimMainWindow(QMainWindow):
         self.current_seg3d = None
         self.recon_mesh = None
         self.view_3d.clear_mesh()
+        self._reset_denoise_state()
         self._add_layer("原始CT数据")
         self.mpr_recon_volume = None
         self.mpr_recon_spacing = None
         self._sync_recon_grid_fields()
+        self._update_post_target_hint()
         self._update_slice_views(reset=True)
         self.status_bar.showMessage(
             "DICOM 加载完成：%s，尺寸 %s，体素 %.2f×%.2f×%.2f mm"
@@ -1615,10 +1755,12 @@ class MedSimMainWindow(QMainWindow):
         self.current_seg3d = None
         self.recon_mesh = None
         self.view_3d.clear_mesh()
+        self._reset_denoise_state()
         self._add_layer("原始CT数据")
         self.mpr_recon_volume = None
         self.mpr_recon_spacing = None
         self._sync_recon_grid_fields()
+        self._update_post_target_hint()
         self._update_slice_views(reset=True)
         self.status_bar.showMessage(
             "NIfTI 加载完成：%s，尺寸 %s，体素 %.2f×%.2f×%.2f mm"
@@ -1752,9 +1894,11 @@ class MedSimMainWindow(QMainWindow):
         self.current_seg3d = None
         self.recon_mesh = None
         self.view_3d.clear_mesh()
+        self._reset_denoise_state()
         self.mpr_recon_volume = None
         self.mpr_recon_spacing = None
         self._sync_recon_grid_fields()
+        self._update_post_target_hint()
         self._update_slice_views(reset=True)
         self._add_layer("数字模体")
         self.status_bar.showMessage(
@@ -1853,33 +1997,10 @@ class MedSimMainWindow(QMainWindow):
 
 
     # ---------------------------- 骨骼分割 ----------------------------
-    def run_bone_seg(self):
-        mode = self.seg_mode_combo.currentText()
-        method = self.seg_method_combo.currentText()
+    def run_bone_seg2d(self):
+        """二维骨骼分割（DRR成像页）。"""
+        method = self.seg2d_method_combo.currentText()
         note = ""
-
-        if "三维" in mode:
-            try:
-                volume, spacing = self._ensure_ct()
-            except Exception as exc:
-                self._error("无法获取CT数据：%s" % exc)
-                return
-            threshold = float(self.thresh_min.value())
-            try:
-                mask = volume >= threshold
-            except Exception as exc:
-                self._error("分割失败：%s" % exc)
-                return
-            self.current_seg3d = mask
-            self._update_slice_views()
-            voxel_mm3 = float(np.prod(spacing))
-            ratio = float(mask.mean() * 100.0)
-            self._add_layer("三维骨骼分割")
-            self.status_bar.showMessage(
-                "三维分割完成（%s）：阈值 %.0f HU，骨体积 %.1f cm³，占比 %.2f%%%s"
-                % (method, threshold, mask.sum() * voxel_mm3 / 1000.0, ratio, note)
-            )
-            return
 
         if self.current_drr is None:
             self.run_drr()
@@ -1908,30 +2029,59 @@ class MedSimMainWindow(QMainWindow):
 
         self.current_seg2d = mask
         self._show_2d_image(drr, overlay=mask)
-        self._add_layer("骨骼分割结果")
+        self._add_layer("二维骨骼分割")
         self.status_bar.showMessage(
             "二维分割完成（%s）：阈值 %.3f，骨像素占比 %.2f%%%s"
             % (method, threshold, float(mask.mean() * 100.0), note)
         )
 
-    def refine_segment(self):
-        if self.current_seg3d is not None:
-            try:
-                refined = refine_mask(self.current_seg3d, min_size=64,
-                                      fill_holes=False)
-            except Exception as exc:
-                self._error("后处理失败：%s" % exc)
+    def run_bone_seg3d(self, *_):
+        """三维骨骼分割（三维后处理页，可作用于导入数据或重建后数据）。"""
+        method = self.seg3d_method_combo.currentText()
+        note = ""
+        source, volume, spacing = self._postprocess_target()
+        if volume is None:
+            if source == "recon":
+                self._error("还没有重建后数据，请先在“三维重建”中执行重建")
                 return
-            self.current_seg3d = refined
-            self._update_slice_views()
-            self.status_bar.showMessage(
-                "三维分割后处理完成：剩余骨体积 %.1f cm³"
-                % (float(refined.sum()) * float(np.prod(self.ct_spacing)) / 1000.0)
-            )
+            try:
+                volume, spacing = self._ensure_ct()
+            except Exception as exc:
+                self._error("无法获取CT数据：%s" % exc)
+                return
+            _, volume, spacing = self._postprocess_target()
+
+        threshold = float(self.thresh3d_min.value())
+        try:
+            if method == "区域生长":
+                mask = region_grow_mask(volume)
+                note = "（种子点取最亮体素）"
+            else:
+                if method == "深度学习模型":
+                    note = "（算法接口预留，当前回退到 HU 阈值分割）"
+                elif method == "手动勾画":
+                    note = "（交互勾画暂未配置，当前回退到 HU 阈值分割）"
+                mask = volume >= threshold
+            mask = np.asarray(mask, dtype=bool)
+        except Exception as exc:
+            self._error("分割失败：%s" % exc)
             return
 
+        self.current_seg3d = mask
+        self._update_slice_views()
+        voxel_mm3 = float(np.prod(spacing))
+        ratio = float(mask.mean() * 100.0)
+        self._add_layer("三维骨骼分割")
+        self.status_bar.showMessage(
+            "三维分割完成（%s，%s）：阈值 %.0f HU，骨体积 %.1f cm³，"
+            "占比 %.2f%%%s"
+            % (method, "重建后数据" if source == "recon" else "原始数据",
+               threshold, mask.sum() * voxel_mm3 / 1000.0, ratio, note)
+        )
+
+    def refine_segment2d(self):
         if self.current_seg2d is None:
-            self._error("没有可后处理的分割结果，请先执行骨骼分割")
+            self._error("没有可后处理的二维分割结果，请先执行二维分割")
             return
         try:
             refined = refine_mask(self.current_seg2d, min_size=24)
@@ -1944,6 +2094,347 @@ class MedSimMainWindow(QMainWindow):
             "二维分割后处理完成：骨像素占比 %.2f%%"
             % float(refined.mean() * 100.0)
         )
+
+    def refine_segment3d(self):
+        if self.current_seg3d is None:
+            self._error("没有可后处理的三维分割结果，请先执行三维分割")
+            return
+        try:
+            refined = refine_mask(self.current_seg3d, min_size=64,
+                                  fill_holes=False)
+        except Exception as exc:
+            self._error("后处理失败：%s" % exc)
+            return
+        self.current_seg3d = refined
+        self._update_slice_views()
+        _, _, spacing = self._postprocess_target()
+        spacing = spacing if spacing is not None else self.ct_spacing
+        self.status_bar.showMessage(
+            "三维分割后处理完成：剩余骨体积 %.1f cm³"
+            % (float(refined.sum()) * float(np.prod(spacing)) / 1000.0)
+        )
+
+    # ---------------------------- 三维后处理 ----------------------------
+    def _rebuild_denoise_param_widgets(self, *_):
+        """按当前算法的参数表动态生成参数控件。"""
+        if not hasattr(self, "denoise_param_layout"):
+            return
+        layout = self.denoise_param_layout
+        while layout.rowCount():
+            layout.removeRow(0)
+        self.prior_status_label = None
+        self.dictionary_status_label = None
+        self.denoise_param_widgets = {}
+        method = self.denoise_combo.currentText()
+        spec = DENOISE_ALGORITHMS.get(method)
+        if spec is None:
+            return
+        for param in spec["parameters"]:
+            kind = param.get("kind", "float")
+            if kind == "bool":
+                widget = QCheckBox()
+                widget.setChecked(bool(param["default"]))
+            elif kind == "int":
+                widget = self._int_spin(param["min"], param["max"],
+                                        param["default"],
+                                        param.get("suffix", ""),
+                                        max(1, int(param.get("step", 1))))
+            else:
+                widget = self._spin(param["min"], param["max"],
+                                    param["default"],
+                                    param.get("suffix", ""),
+                                    float(param.get("step", 0.1)),
+                                    int(param.get("decimals", 2)))
+            if param.get("tooltip"):
+                widget.setToolTip(param["tooltip"])
+            layout.addRow(param["label"] + ":", widget)
+            self.denoise_param_widgets[param["name"]] = widget
+
+        for key in spec.get("extra_data", []):
+            if key == "prior":
+                self.prior_status_label = QLabel(self._prior_status_text())
+                self.prior_status_label.setWordWrap(True)
+                load_button = QPushButton("加载…")
+                load_button.clicked.connect(self._load_prior_volume)
+                clear_button = QPushButton("清除")
+                clear_button.clicked.connect(self._clear_prior_volume)
+                row = QWidget()
+                row_layout = QHBoxLayout(row)
+                row_layout.setContentsMargins(0, 0, 0, 0)
+                row_layout.addWidget(load_button)
+                row_layout.addWidget(clear_button)
+                row_layout.addWidget(self.prior_status_label, 1)
+                layout.addRow("先验数据:", row)
+            elif key == "dictionary":
+                self.dictionary_status_label = QLabel(
+                    self._dictionary_status_text())
+                self.dictionary_status_label.setWordWrap(True)
+                load_button = QPushButton("加载…")
+                load_button.clicked.connect(self._load_denoise_dictionary)
+                clear_button = QPushButton("清除")
+                clear_button.clicked.connect(self._clear_denoise_dictionary)
+                row = QWidget()
+                row_layout = QHBoxLayout(row)
+                row_layout.setContentsMargins(0, 0, 0, 0)
+                row_layout.addWidget(load_button)
+                row_layout.addWidget(clear_button)
+                row_layout.addWidget(self.dictionary_status_label, 1)
+                layout.addRow("字典:", row)
+
+    def _prior_status_text(self):
+        if self.prior_volume is None:
+            return "未加载（默认使用待处理数据本身）"
+        return "%s %s" % (self._prior_name or "已加载",
+                          tuple(int(v) for v in self.prior_volume.shape))
+
+    def _dictionary_status_text(self):
+        if self.denoise_dictionary is None:
+            return "未加载（自动从体数据构建字典）"
+        return "%s %s" % (self._dictionary_name or "已加载",
+                          tuple(int(v) for v in self.denoise_dictionary.shape))
+
+    def _collect_denoise_params(self):
+        params = {}
+        for name, widget in self.denoise_param_widgets.items():
+            if isinstance(widget, QCheckBox):
+                params[name] = bool(widget.isChecked())
+            elif isinstance(widget, QDoubleSpinBox):
+                params[name] = float(widget.value())
+            elif isinstance(widget, QSpinBox):
+                params[name] = int(widget.value())
+        return params
+
+    def _load_prior_volume(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择先验体数据", "",
+            "体数据 (*.npy *.nii *.nii.gz);;所有文件 (*)")
+        if not path:
+            return
+        try:
+            lower = path.lower()
+            if lower.endswith(".npy"):
+                data = np.load(path)
+            elif lower.endswith(".nii") or lower.endswith(".nii.gz"):
+                data, _ = load_nifti_file(path)
+            else:
+                raise ValueError("仅支持 .npy / .nii / .nii.gz")
+            data = np.asarray(data, dtype=np.float32)
+            if data.ndim != 3:
+                raise ValueError("先验数据必须是三维数组")
+        except Exception as exc:
+            self._error("先验数据加载失败：%s" % exc)
+            return
+        self.prior_volume = data
+        self._prior_name = os.path.basename(path)
+        label = getattr(self, "prior_status_label", None)
+        if label is not None:
+            label.setText(self._prior_status_text())
+        self.status_bar.showMessage(
+            "先验数据已加载：%s %s" % (self._prior_name, data.shape))
+
+    def _clear_prior_volume(self):
+        self.prior_volume = None
+        self._prior_name = ""
+        label = getattr(self, "prior_status_label", None)
+        if label is not None:
+            label.setText(self._prior_status_text())
+
+    def _load_denoise_dictionary(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择字典文件", "", "NumPy 数组 (*.npy);;所有文件 (*)")
+        if not path:
+            return
+        try:
+            data = np.load(path)
+            if data.ndim != 4:
+                raise ValueError(
+                    "字典需为 4D 数组 (numElements, N_d1, N_d2, N_d3)")
+            data = np.ascontiguousarray(data, dtype=np.float32)
+        except Exception as exc:
+            self._error("字典加载失败：%s" % exc)
+            return
+        self.denoise_dictionary = data
+        self._dictionary_name = os.path.basename(path)
+        label = getattr(self, "dictionary_status_label", None)
+        if label is not None:
+            label.setText(self._dictionary_status_text())
+        self.status_bar.showMessage(
+            "字典已加载：%s %s" % (self._dictionary_name, data.shape))
+
+    def _clear_denoise_dictionary(self):
+        self.denoise_dictionary = None
+        self._dictionary_name = ""
+        label = getattr(self, "dictionary_status_label", None)
+        if label is not None:
+            label.setText(self._dictionary_status_text())
+
+    def _on_denoise_toggled(self, checked):
+        self.denoise_enabled = bool(checked)
+        if checked and self.denoised_volume is None:
+            self.status_bar.showMessage(
+                "降噪已开启，但还没有降噪结果：请点击“执行降噪”")
+        self._update_denoise_status()
+        self._refresh_denoise_display()
+
+    def _update_denoise_status(self):
+        if not hasattr(self, "denoise_status_label"):
+            return
+        if self.denoised_volume is None:
+            self.denoise_status_label.setText("当前：未执行降噪")
+            return
+        _, volume, _ = self._postprocess_target()
+        if self._denoise_applied_to(volume):
+            self.denoise_status_label.setText(
+                "当前：已启用降噪（%s），三视图 / 三维显示降噪结果"
+                % self.denoise_method)
+        elif self.denoise_enabled:
+            self.denoise_status_label.setText(
+                "当前：降噪结果与所选数据不匹配（数据可能已更新），"
+                "请重新执行降噪")
+        else:
+            self.denoise_status_label.setText(
+                "当前：已有降噪结果（%s），开关关闭时显示原数据"
+                % self.denoise_method)
+
+    def _reset_denoise_state(self):
+        self.denoised_volume = None
+        self.denoised_spacing = None
+        self.denoise_source_volume = None
+        self.denoise_method = ""
+        self.denoise_enabled = False
+        if hasattr(self, "denoise_enable_check"):
+            self.denoise_enable_check.blockSignals(True)
+            self.denoise_enable_check.setChecked(False)
+            self.denoise_enable_check.blockSignals(False)
+        self._update_denoise_status()
+
+    def _refresh_denoise_display(self):
+        if self.current_ct is None:
+            return
+        self._update_slice_views()
+        volume, spacing = self._active_volume()
+        if (hasattr(self, "view_3d") and self.view_3d.volume is not None
+                and volume is not None):
+            azimuth = self.view_3d.azimuth
+            elevation = self.view_3d.elevation
+            zoom = self.view_3d.zoom
+            self.view_3d.set_volume(
+                volume, spacing,
+                float(self.mpr_level_spin.value()),
+                max(float(self.mpr_window_spin.value()), 1.0),
+            )
+            self.view_3d.azimuth = azimuth
+            self.view_3d.elevation = elevation
+            self.view_3d.zoom = zoom
+            self.view_3d.render()
+
+    def run_denoise(self):
+        method = self.denoise_combo.currentText()
+        if method not in DENOISE_ALGORITHMS:
+            self._error("未知降噪算法：%s" % method)
+            return
+        source, volume, spacing = self._postprocess_target()
+        if volume is None:
+            if source == "recon":
+                self._error("还没有重建后数据，请先在“三维重建”中执行重建")
+                return
+            try:
+                volume, spacing = self._ensure_ct()
+            except Exception as exc:
+                self._error("无法获取CT数据：%s" % exc)
+                return
+            source, volume, spacing = self._postprocess_target()
+
+        params = self._collect_denoise_params()
+        extra = {}
+        spec = DENOISE_ALGORITHMS[method]
+        if "prior" in spec.get("extra_data", []):
+            prior = self.prior_volume
+            if prior is not None and tuple(prior.shape) != tuple(volume.shape):
+                try:
+                    prior, _ = resample_volume(
+                        prior, (1.0, 1.0, 1.0),
+                        target_shape=tuple(volume.shape))
+                except Exception as exc:
+                    self._error("先验数据重采样失败：%s" % exc)
+                    return
+            extra["prior"] = prior
+        if "dictionary" in spec.get("extra_data", []):
+            extra["dictionary"] = self.denoise_dictionary
+
+        started = time.perf_counter()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
+        self.status_bar.showMessage("正在执行 %s 三维降噪…" % method)
+        QApplication.processEvents()
+        try:
+            result = denoise_volume(volume, method, params, extra_data=extra)
+        except Exception as exc:
+            self._error("降噪失败：%s" % exc)
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setVisible(False)
+
+        self.denoised_volume = np.asarray(result, dtype=np.float32)
+        self.denoised_spacing = spacing
+        self.denoise_source_volume = volume
+        self.denoise_source_key = source
+        self.denoise_method = method
+        self.denoise_enabled = True
+        self.denoise_enable_check.blockSignals(True)
+        self.denoise_enable_check.setChecked(True)
+        self.denoise_enable_check.blockSignals(False)
+        self._refresh_denoise_display()
+        self._update_denoise_status()
+        self._add_layer("降噪结果")
+        self.status_bar.showMessage(
+            "降噪完成：%s（%s），耗时 %.1f s；三视图 / 三维显示降噪结果"
+            % (method, "重建后数据" if source == "recon" else "原始数据",
+               time.perf_counter() - started), 12000)
+
+    def clear_denoise(self):
+        self._reset_denoise_state()
+        self._refresh_denoise_display()
+        self.status_bar.showMessage("已清除降噪结果，三视图 / 三维显示原数据")
+
+    def run_screw_detection(self):
+        method_text = self.screw_method_combo.currentText()
+        source, volume, spacing = self._postprocess_target()
+        if volume is None:
+            if source == "recon":
+                self._error("还没有重建后数据，请先在“三维重建”中执行重建")
+                return
+            try:
+                volume, spacing = self._ensure_ct()
+            except Exception as exc:
+                self._error("无法获取CT数据：%s" % exc)
+                return
+        config = ScrewDetectionConfig(
+            method=SCREW_METHOD_KEYS.get(method_text, "traditional"),
+            threshold_hu=float(self.screw_threshold_spin.value()),
+            min_length_mm=float(self.screw_min_length_spin.value()),
+        )
+        try:
+            result = detect_screws(volume, spacing, config)
+        except NotImplementedError as exc:
+            self.status_bar.showMessage(str(exc), 12000)
+            if os.environ.get("XLAB_NO_DIALOG") != "1":
+                QMessageBox.information(self, "螺钉识别", str(exc))
+            return
+        except Exception as exc:
+            self._error("螺钉识别失败：%s" % exc)
+            return
+        self.screw_result = result
+        self._add_layer("螺钉识别")
+        count = (result.count() if isinstance(result, ScrewDetectionResult)
+                 else 0)
+        message = getattr(result, "message", "")
+        self.status_bar.showMessage(
+            "螺钉识别完成（%s）：共 %d 颗%s"
+            % (method_text, count, ("，" + message) if message else ""), 12000)
 
     # ---------------------------- 三维重建 ----------------------------
     def _fdk_config(self):
@@ -1958,8 +2449,8 @@ class MedSimMainWindow(QMainWindow):
             mar_enabled=mar_enabled,
             mar_method=(FDK_MAR_METHODS[1] if mar_enabled
                         else FDK_MAR_METHODS[0]),
-            postprocess=self.fdk_denoise_combo.currentText(),
-            postprocess_strength=float(self.fdk_denoise_strength_spin.value()),
+            postprocess="关闭",
+            postprocess_strength=0.0,
             window_center=float(self.mpr_level_spin.value()),
             window_width=max(float(self.mpr_window_spin.value()), 1.0),
             output_shape=shape,
@@ -1999,6 +2490,8 @@ class MedSimMainWindow(QMainWindow):
         iso = float(self.recon_thresh.value())
         self.mpr_recon_volume = volume
         self.mpr_recon_spacing = spacing
+        self._update_post_target_hint()
+        self._update_denoise_status()
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(20)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -2016,8 +2509,7 @@ class MedSimMainWindow(QMainWindow):
                 self.progress_bar.setVisible(False)
                 QApplication.restoreOverrideCursor()
                 self.central_tabs.setCurrentIndex(0)
-                if (hasattr(self, "mpr_use_recon_check")
-                        and self.mpr_use_recon_check.isChecked()):
+                if self._using_recon_data():
                     self._update_slice_views(reset=True)
                 self._add_layer("三维体渲染")
                 self.status_bar.showMessage(
@@ -2055,8 +2547,7 @@ class MedSimMainWindow(QMainWindow):
         self.recon_mesh = (verts, faces, normals)
         self.view_3d.set_mesh(verts, faces, normals)
         self.central_tabs.setCurrentIndex(0)
-        if (hasattr(self, "mpr_use_recon_check")
-                and self.mpr_use_recon_check.isChecked()):
+        if self._using_recon_data():
             self._update_slice_views(reset=True)
         self._add_layer("三维重建模型")
         self.status_bar.showMessage(
@@ -2222,9 +2713,14 @@ class MedSimMainWindow(QMainWindow):
             "kvp": self.kv_spin.value(),
             "filtration": self.filter_combo.currentText(),
             "filter_thickness": self.filter_thickness_spin.value(),
-            "seg_mode": self.seg_mode_combo.currentText(),
-            "seg_method": self.seg_method_combo.currentText(),
-            "seg_threshold": self.thresh_min.value(),
+            "seg2d_method": self.seg2d_method_combo.currentText(),
+            "seg3d_method": self.seg3d_method_combo.currentText(),
+            "seg3d_threshold": self.thresh3d_min.value(),
+            "post_target": self.post_target_combo.currentText(),
+            "denoise_method": self.denoise_combo.currentText(),
+            "screw_method": self.screw_method_combo.currentText(),
+            "screw_threshold": self.screw_threshold_spin.value(),
+            "screw_min_length": self.screw_min_length_spin.value(),
             "recon_method": self.recon_method.currentText(),
             "recon_threshold": self.recon_thresh.value(),
             "recon_limit": self.recon_limit_spin.value(),
@@ -2234,8 +2730,6 @@ class MedSimMainWindow(QMainWindow):
             "fdk_kernel": self.fdk_kernel_combo.currentText(),
             "fdk_scan": self.fdk_scan_combo.currentText(),
             "fdk_mar": self.fdk_mar_check.isChecked(),
-            "fdk_denoise": self.fdk_denoise_combo.currentText(),
-            "fdk_denoise_strength": self.fdk_denoise_strength_spin.value(),
             "mpr_window": self.mpr_window_spin.value(),
             "mpr_level": self.mpr_level_spin.value(),
             "oblique_rx": self.oblique_rx_slider.value(),
@@ -2275,10 +2769,11 @@ class MedSimMainWindow(QMainWindow):
             (self.phantom_nz_spin, "phantom_nz", int),
             (self.kv_spin, "kvp", float),
             (self.filter_thickness_spin, "filter_thickness", float),
-            (self.thresh_min, "seg_threshold", float),
+            (self.thresh3d_min, "seg3d_threshold", float),
+            (self.screw_threshold_spin, "screw_threshold", float),
+            (self.screw_min_length_spin, "screw_min_length", float),
             (self.recon_thresh, "recon_threshold", float),
             (self.recon_limit_spin, "recon_limit", int),
-            (self.fdk_denoise_strength_spin, "fdk_denoise_strength", float),
             (self.mpr_window_spin, "mpr_window", int),
             (self.mpr_level_spin, "mpr_level", int),
             (self.oblique_rx_slider, "oblique_rx", int),
@@ -2292,12 +2787,14 @@ class MedSimMainWindow(QMainWindow):
         combos = (
             (self.phantom_combo, "phantom"),
             (self.filter_combo, "filtration"),
-            (self.seg_mode_combo, "seg_mode"),
-            (self.seg_method_combo, "seg_method"),
+            (self.seg2d_method_combo, "seg2d_method"),
+            (self.seg3d_method_combo, "seg3d_method"),
+            (self.post_target_combo, "post_target"),
+            (self.denoise_combo, "denoise_method"),
+            (self.screw_method_combo, "screw_method"),
             (self.recon_method, "recon_method"),
             (self.fdk_kernel_combo, "fdk_kernel"),
             (self.fdk_scan_combo, "fdk_scan"),
-            (self.fdk_denoise_combo, "fdk_denoise"),
         )
         for widget, key in combos:
             if key in params:

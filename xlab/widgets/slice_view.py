@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """三视图正交切面控件。"""
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPointF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QFrame, QGraphicsEllipseItem, QGraphicsLineItem, QGraphicsScene,
-    QGraphicsSimpleTextItem, QGraphicsView,
+    QFrame, QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
+    QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
 )
 
 from ..utils import *
@@ -42,7 +42,11 @@ class SliceView(QGraphicsView):
         self.rotation = np.eye(3)
         self.display_rotation = np.eye(3)
         self.oblique = False
+        self.oblique_center = None   # 斜切图像的采样中心（点击不再改变它）
         self.offset_mm = 0.0
+        self._pan_start = None
+        self._pan_center = None
+        self._pan_moved = False
         self._scale_row = 1.0
         self._scale_col = 1.0
         self._pixel = 1.0
@@ -63,6 +67,9 @@ class SliceView(QGraphicsView):
     def set_rotation(self, rotation):
         self.rotation = np.asarray(rotation, dtype=np.float64)
         self.oblique = not np.allclose(self.rotation, np.eye(3), atol=1e-4)
+        if not self.oblique:
+            # 回到正交切面时清除斜切采样中心，下次旋转重新以当前光标为中心
+            self.oblique_center = None
         if self.volume is not None:
             self.render()
 
@@ -90,7 +97,7 @@ class SliceView(QGraphicsView):
         else:
             sample = rotation[:, 0]
             x_axis, row_axis = basis[:, 0], basis[:, 1]
-        return float(np.arctan2(-float(sample @ row_axis),
+        return float(np.arctan2(float(sample @ row_axis),
                                 float(sample @ x_axis)))
 
     def set_offset(self, offset_mm):
@@ -109,14 +116,18 @@ class SliceView(QGraphicsView):
         }[self.orientation]
 
     def update_data(self, volume, spacing, overlay=None, reset=False):
+        old_shape = None if self.volume is None else self.volume.shape
         self.volume = None if volume is None else np.asarray(volume)
         self.spacing = tuple(float(v) for v in spacing)
         self.overlay = overlay
         if self.volume is None:
             self.index = 0
             self.cursor = None
+            self.oblique_center = None
             self._show_placeholder()
             return
+        if old_shape != self.volume.shape:
+            self.oblique_center = None
         if reset or self.index >= self.max_index():
             self.index = int(self.max_index() // 2)
         self.render()
@@ -133,9 +144,8 @@ class SliceView(QGraphicsView):
 
     def set_cursor(self, cursor):
         self.cursor = tuple(int(v) for v in cursor) if cursor is not None else None
-        if self.oblique and self.volume is not None:
-            self.render()
-        else:
+        if self.volume is not None:
+            # 斜切图像固定在自己的采样中心，移动光标只更新十字线
             self._update_crosshair()
 
     def set_window(self, center, width):
@@ -204,9 +214,12 @@ class SliceView(QGraphicsView):
             window = (self.window_center, self.window_width)
 
         if self.oblique:
-            center = self.cursor
+            center = self.oblique_center
             if center is None:
-                center = tuple(size // 2 for size in self.volume.shape)
+                center = self.cursor
+                if center is None:
+                    center = tuple(size // 2 for size in self.volume.shape)
+                self.oblique_center = tuple(int(v) for v in center)
             basis = self.display_basis()
             data, pixel = oblique_slice_rotation(
                 self.volume, self.spacing, center, basis,
@@ -255,9 +268,12 @@ class SliceView(QGraphicsView):
 
         handle_pen = QPen(QColor(255, 210, 60, 230), 1.4)
         handle_pen.setCosmetic(True)
-        handle = QGraphicsEllipseItem(0, 0, 10, 10)
+        # 椭圆固定为屏幕像素大小，避免图像分辨率变化时热区/外观失真
+        handle = QGraphicsEllipseItem(-5.0, -5.0, 10.0, 10.0)
         handle.setPen(handle_pen)
         handle.setBrush(QBrush(QColor(255, 210, 60, 200)))
+        handle.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations,
+                       True)
         handle.setToolTip("拖动旋转十字线（三视图联动）")
         handle.setVisible(False)
         scene.addItem(handle)
@@ -269,8 +285,17 @@ class SliceView(QGraphicsView):
 
     def _crosshair_center(self):
         if self.oblique:
-            width, height = self._image_size
-            return (height / 2.0, width / 2.0)
+            if self.cursor is None or self._image_size[0] <= 0:
+                return None
+            dz, dy, dx = self.spacing
+            z, y, x = self.cursor
+            point = np.array([x * dx, y * dy, z * dz], dtype=np.float64)
+            delta = point - self._center_mm
+            x_mm = float(delta @ self._col_axis)
+            y_mm = float(delta @ self._row_axis)
+            half = (self._image_size[0] - 1) / 2.0
+            pixel = max(float(self._pixel), 1e-9)
+            return (half + y_mm / pixel, half + x_mm / pixel)
         plane = self._inplane_cursor()
         if plane is None:
             return None
@@ -325,9 +350,11 @@ class SliceView(QGraphicsView):
 
         if self._handle_item is not None:
             radius = min(float(width), float(height)) * 0.20
-            handle_x = float(np.clip(col + radius * np.cos(angle), 6.0, width - 6.0))
-            handle_y = float(np.clip(row + radius * np.sin(angle), 6.0, height - 6.0))
-            self._handle_item.setRect(handle_x - 5.0, handle_y - 5.0, 10.0, 10.0)
+            handle_x = float(np.clip(col + radius * np.cos(angle),
+                                     0.0, width))
+            handle_y = float(np.clip(row + radius * np.sin(angle),
+                                     0.0, height))
+            self._handle_item.setPos(handle_x, handle_y)
             self._handle_item.setVisible(True)
             self._handle_pos = (handle_x, handle_y)
 
@@ -345,7 +372,7 @@ class SliceView(QGraphicsView):
         x_mm = (point.x() - half) * self._pixel
         y_mm = (point.y() - half) * self._pixel
         world = (self._center_mm + self._col_axis * x_mm
-                 - self._row_axis * y_mm)
+                 + self._row_axis * y_mm)
         dz, dy, dx = self.spacing
         z = int(round(world[2] / dz))
         y = int(round(world[1] / dy))
@@ -360,7 +387,10 @@ class SliceView(QGraphicsView):
             position = self.mapToScene(event.position().toPoint())
             if self._handle_pos is not None:
                 hx, hy = self._handle_pos
-                if ((position.x() - hx) ** 2 + (position.y() - hy) ** 2) <= 144.0:
+                handle_point = self.mapFromScene(QPointF(hx, hy))
+                dx = event.position().x() - handle_point.x()
+                dy = event.position().y() - handle_point.y()
+                if dx * dx + dy * dy <= 100.0:
                     center = self._crosshair_center()
                     if center is not None:
                         self._rotate_center = center
@@ -371,9 +401,11 @@ class SliceView(QGraphicsView):
                     return
 
             if self.oblique:
-                voxel = self._scene_to_voxel(event.position().toPoint())
-                if voxel is not None:
-                    self.centerChanged.emit(*voxel)
+                # 单击只移动十字线；拖动才平移斜切图像
+                self._pan_start = position
+                self._pan_center = self.oblique_center
+                self._pan_moved = False
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 return
 
             row = position.y() / self._scale_row
@@ -391,6 +423,26 @@ class SliceView(QGraphicsView):
                 return
         super().mousePressEvent(event)
 
+    def _pan_oblique_center(self, delta_x, delta_y):
+        """拖动斜切图像：只移动采样中心，不改变三视图光标。"""
+        center = self._pan_center
+        if center is None:
+            center = self.oblique_center
+        if center is None:
+            center = tuple(size // 2 for size in self.volume.shape)
+        dz, dy, dx = self.spacing
+        base = np.array([center[2] * dx, center[1] * dy, center[0] * dz],
+                        dtype=np.float64)
+        pixel = max(float(self._pixel), 1e-9)
+        world = (base - self._col_axis * (delta_x * pixel)
+                 - self._row_axis * (delta_y * pixel))
+        nz, ny, nx = self.volume.shape
+        z = int(np.clip(round(world[2] / dz), 0, nz - 1))
+        y = int(np.clip(round(world[1] / dy), 0, ny - 1))
+        x = int(np.clip(round(world[0] / dx), 0, nx - 1))
+        self.oblique_center = (z, y, x)
+        self.render()
+
     def mouseMoveEvent(self, event):
         if self._rotate_center is not None and self.volume is not None:
             position = self.mapToScene(event.position().toPoint())
@@ -401,12 +453,31 @@ class SliceView(QGraphicsView):
             if abs(delta) > 1e-3:
                 self.rotationDelta.emit(self.orientation, float(delta))
             return
+        if self._pan_start is not None and self.volume is not None:
+            position = self.mapToScene(event.position().toPoint())
+            delta_x = position.x() - self._pan_start.x()
+            delta_y = position.y() - self._pan_start.y()
+            if not self._pan_moved and abs(delta_x) + abs(delta_y) > 2.0:
+                self._pan_moved = True
+            if self._pan_moved:
+                self._pan_oblique_center(delta_x, delta_y)
+            return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if self._rotate_center is not None:
             self._rotate_center = None
             self._last_angle = None
+            return
+        if self._pan_start is not None:
+            if not self._pan_moved:
+                voxel = self._scene_to_voxel(event.position().toPoint())
+                if voxel is not None:
+                    self.positionClicked.emit(*voxel)
+            self._pan_start = None
+            self._pan_center = None
+            self._pan_moved = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
             return
         super().mouseReleaseEvent(event)
 

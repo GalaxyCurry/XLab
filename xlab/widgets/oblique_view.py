@@ -29,6 +29,7 @@ class ObliqueView(QGraphicsView):
         self.volume = None
         self.spacing = (1.0, 1.0, 1.0)
         self.cursor = None
+        self.view_center = None      # 斜切图像的采样中心（点击不改变它）
         self.angles = (0, 0, 0)
         self.offset = 0
         self.window_center = None
@@ -54,9 +55,11 @@ class ObliqueView(QGraphicsView):
     def clear(self):
         self.volume = None
         self.cursor = None
+        self.view_center = None
         self._show_placeholder()
 
     def set_data(self, volume, spacing, cursor, angles, offset, window=None):
+        old_shape = None if self.volume is None else self.volume.shape
         self.volume = None if volume is None else np.asarray(volume)
         self.spacing = tuple(float(v) for v in spacing)
         self.cursor = tuple(cursor) if cursor is not None else None
@@ -65,9 +68,22 @@ class ObliqueView(QGraphicsView):
         if window is not None:
             self.window_center, self.window_width = float(window[0]), float(window[1])
         if self.volume is None:
+            self.view_center = None
             self._show_placeholder()
             return
+        if old_shape != self.volume.shape or self.view_center is None:
+            self.view_center = (tuple(int(v) for v in self.cursor)
+                                if self.cursor is not None else None)
         self.render()
+
+    def recenter(self, cursor=None):
+        """显式把斜切图像重新居中到指定光标（点击不再自动居中）。"""
+        if cursor is not None:
+            self.cursor = tuple(int(v) for v in cursor)
+        if self.cursor is not None:
+            self.view_center = tuple(int(v) for v in self.cursor)
+        if self.volume is not None:
+            self.render()
 
     def set_window(self, center, width):
         self.window_center = float(center)
@@ -94,9 +110,12 @@ class ObliqueView(QGraphicsView):
         if self.volume is None:
             self._show_placeholder()
             return
-        center = self.cursor
+        center = self.view_center
         if center is None:
-            center = tuple(size // 2 for size in self.volume.shape)
+            center = self.cursor
+            if center is None:
+                center = tuple(size // 2 for size in self.volume.shape)
+            self.view_center = tuple(int(v) for v in center)
         data, pixel = oblique_slice(self.volume, self.spacing, center,
                                     self.angles, self.offset, size=256,
                                     plane=self.plane)
@@ -121,12 +140,26 @@ class ObliqueView(QGraphicsView):
         pen = QPen(QColor(255, 210, 60, 220), 1.2)
         pen.setStyle(Qt.PenStyle.DashLine)
         pen.setCosmetic(True)
-        cx = image.width() / 2.0
-        cy = image.height() / 2.0
-        self.scene().addLine(cx, 0.0, cx, float(image.height()), pen)
-        self.scene().addLine(0.0, cy, float(image.width()), cy, pen)
+        row, col = self._crosshair_position()
+        if (row is not None and 0.0 <= row <= image.height()
+                and 0.0 <= col <= image.width()):
+            self.scene().addLine(col, 0.0, col, float(image.height()), pen)
+            self.scene().addLine(0.0, row, float(image.width()), row, pen)
 
         self.fitInView(self.scene().sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def _crosshair_position(self):
+        if self.cursor is None or self._image_size[0] <= 0:
+            return (None, None)
+        dz, dy, dx = self.spacing
+        z, y, x = self.cursor
+        point = np.array([x * dx, y * dy, z * dz], dtype=np.float64)
+        delta = point - self._center_mm
+        x_mm = float(delta @ self._col_axis)
+        y_mm = float(delta @ self._row_axis)
+        half = (self._image_size[0] - 1) / 2.0
+        pixel = max(float(self._pixel), 1e-9)
+        return (half + y_mm / pixel, half + x_mm / pixel)
 
     def _scene_to_voxel(self, position):
         if self.volume is None:
@@ -136,7 +169,7 @@ class ObliqueView(QGraphicsView):
         x_mm = (point.x() - half) * self._pixel
         y_mm = (point.y() - half) * self._pixel
         world = (self._center_mm + self._col_axis * x_mm
-                 - self._row_axis * y_mm)
+                 + self._row_axis * y_mm)
         dz, dy, dx = self.spacing
         z = int(round(world[2] / dz))
         y = int(round(world[1] / dy))

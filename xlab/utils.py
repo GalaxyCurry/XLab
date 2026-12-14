@@ -98,7 +98,11 @@ def oblique_axes(angles_deg, plane="cross"):
 
 def oblique_slice_rotation(volume, spacing, center_voxel, rotation, offset_mm,
                            size=256, plane="cross"):
-    """按旋转矩阵重采样一张任意平面。"""
+    """按旋转矩阵重采样一张任意平面。
+
+    图像行方向与正交切面保持一致：行号增大对应沿 +row_axis 方向，
+    因此未旋转时斜切图与三视图同向（不会上下颠倒）。
+    """
     vol = np.asarray(volume, dtype=np.float32)
     dz, dy, dx = (float(value) for value in spacing)
     col_axis, row_axis, plane_normal = oblique_axes_matrix(rotation, plane)
@@ -113,13 +117,13 @@ def oblique_slice_rotation(volume, spacing, center_voxel, rotation, offset_mm,
 
     grid_x = (center[0]
               + coords[None, :] * col_axis[0]
-              - coords[:, None] * row_axis[0])
+              + coords[:, None] * row_axis[0])
     grid_y = (center[1]
               + coords[None, :] * col_axis[1]
-              - coords[:, None] * row_axis[1])
+              + coords[:, None] * row_axis[1])
     grid_z = (center[2]
               + coords[None, :] * col_axis[2]
-              - coords[:, None] * row_axis[2])
+              + coords[:, None] * row_axis[2])
 
     if SCIPY_AVAILABLE:
         image = ndi.map_coordinates(

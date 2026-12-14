@@ -3,8 +3,8 @@
 
 当前只定义稳定的参数对象和调用入口，不实现 FDK/MAR/降噪算法。
 后续可以：
-  - 在 Python 中实现重建函数并注册到 accelerator；或
-  - 用 ctypes 包装 C++ 动态库后注册到 accelerator。
+  - 在 Python 中实现重建函数并注册到 accelerator；
+  - 或用 ctypes 包装 C++ 动态库后注册到 accelerator。
 
 调用方（界面）只依赖 FDKConfig 和 fdk_reconstruct，算法实现可以独立替换。
 """
@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from .accel import accelerator
+from .denoising import DENOISE_METHODS
 
 FDK_FILTER_KERNELS = (
     "Ram-Lak",
@@ -22,13 +23,7 @@ FDK_FILTER_KERNELS = (
     "Butterworth",
 )
 FDK_SCAN_MODES = ("短扫描", "环扫描（全 360°）")
-FDK_POSTPROCESS_METHODS = (
-    "关闭",
-    "高斯滤波",
-    "中值滤波",
-    "双边滤波",
-    "BM3D",
-)
+FDK_POSTPROCESS_METHODS = ("关闭",) + tuple(DENOISE_METHODS)
 FDK_MAR_METHODS = (
     "关闭",
     "阈值金属校正",
