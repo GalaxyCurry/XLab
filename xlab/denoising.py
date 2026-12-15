@@ -13,7 +13,16 @@
 import numpy as np
 
 from src.denoise import Denoise
-from src.generateDictionary import generateDCTDictionary
+from src.generateDictionary import (
+    generateDCTDictionary, generateLegendreDictionary,
+)
+
+
+_DICTIONARY_GENERATORS = {
+    "generateLegendreDictionary": generateLegendreDictionary,
+    "generateDCTDictionary": generateDCTDictionary,
+}
+DICTIONARY_GENERATORS = tuple(_DICTIONARY_GENERATORS)
 
 
 # ============================ 参数表 ============================
@@ -32,6 +41,12 @@ def _param(name, label, default, minimum, maximum, step=1.0, decimals=2,
         "suffix": suffix,
         "tooltip": tooltip,
     }
+
+
+DICTIONARY_PARAMETERS = (
+    _param("N_max", "N_max", 8, 2, 16, 1, 0, kind="int"),
+    _param("do3D", "do3D", False, 0, 0, 0, 0, kind="bool"),
+)
 
 
 DENOISE_ALGORITHMS = {
@@ -114,13 +129,15 @@ DENOISE_ALGORITHMS = {
         "required": ["f", "dictionary"],
         "optional": {"sparsityThreshold": 8, "epsilon": 0.0},
         "extra_data": ["dictionary"],
+        "dictionary_generators": list(DICTIONARY_GENERATORS),
+        "dictionary_parameters": list(DICTIONARY_PARAMETERS),
         "dictionary_format": "4D NumPy C-contiguous float32 "
                              "(numElements,N_d1,N_d2,N_d3)",
         "inplace": True,
         "returns": "bool",
         "label": "字典去噪",
-        "description": "三维分块稀疏编码去噪；"
-                       "未加载字典时使用默认 4×4×4 DCT 字典。",
+        "description": "三维分块稀疏编码去噪；字典由 generateLegendreDictionary "
+                       "或 generateDCTDictionary 生成。",
         "parameters": [
             _param("sparsityThreshold", "稀疏度（保留系数）", 8, 1, 64, 1, 0,
                    kind="int"),
@@ -159,6 +176,49 @@ def denoise_parameter_defaults(method):
     if spec is None:
         raise ValueError("未知降噪算法：%s" % method)
     return {param["name"]: param["default"] for param in spec["parameters"]}
+
+
+def dictionary_parameter_defaults():
+    """返回字典生成参数的默认值（N_max / do3D）。"""
+    return {param["name"]: param["default"]
+            for param in DICTIONARY_PARAMETERS}
+
+
+def _coerce_dictionary_params(params):
+    params = params or {}
+    defaults = dictionary_parameter_defaults()
+    nmax_spec = next(param for param in DICTIONARY_PARAMETERS
+                     if param["name"] == "N_max")
+    nmax_value = params.get("N_max")
+    if nmax_value is None:
+        nmax_value = defaults["N_max"]
+    nmax = int(round(float(nmax_value)))
+    nmax = max(nmax_spec["min"], min(nmax_spec["max"], nmax))
+    do3d_value = params.get("do3D")
+    if do3d_value is None:
+        do3d_value = defaults["do3D"]
+    return {"N_max": nmax, "do3D": bool(do3d_value)}
+
+
+def generate_dictionary(method, N_max=None, do3D=None):
+    """按选择的生成方式生成字典：generateLegendreDictionary / generateDCTDictionary。"""
+    name = str(method or "").strip()
+    if not name:
+        raise ValueError(
+            "必须选择一种字典生成方式："
+            "generateLegendreDictionary 或 generateDCTDictionary")
+    generator = _DICTIONARY_GENERATORS.get(name)
+    if generator is None:
+        raise ValueError("未知字典生成方式：%s" % method)
+    params = _coerce_dictionary_params({"N_max": N_max, "do3D": do3D})
+    dictionary = generator(params["N_max"], do3D=params["do3D"])
+    dictionary = np.asarray(dictionary, dtype=np.float32)
+    if dictionary.ndim != 4:
+        raise ValueError("字典需为 4D 数组 "
+                         "(numElements, N_d1, N_d2, N_d3)")
+    if dictionary.shape[0] == 0:
+        raise ValueError("字典至少需要包含一个基向量")
+    return np.ascontiguousarray(dictionary)
 
 
 def _coerce_params(spec, params):
@@ -232,7 +292,9 @@ def denoise_volume(volume, method, params=None, extra_data=None):
     elif method == "DictionaryDenoising":
         dictionary = extra.get("dictionary")
         if dictionary is None:
-            dictionary = generateDCTDictionary(4, do3D=True)
+            raise ValueError(
+                "DictionaryDenoising 必须指定字典：请选择 "
+                "generateLegendreDictionary 或 generateDCTDictionary 生成")
         dictionary = np.asarray(dictionary, dtype=np.float32)
         if dictionary.ndim != 4:
             raise ValueError("字典需为 4D 数组 "
@@ -261,6 +323,12 @@ def denoise_volume(volume, method, params=None, extra_data=None):
 __all__ = [
     "DENOISE_ALGORITHMS",
     "DENOISE_METHODS",
+    "DICTIONARY_GENERATORS",
+    "DICTIONARY_PARAMETERS",
+    "dictionary_parameter_defaults",
+    "generate_dictionary",
+    "generateLegendreDictionary",
+    "generateDCTDictionary",
     "denoise_parameter_defaults",
     "denoise_volume",
 ]

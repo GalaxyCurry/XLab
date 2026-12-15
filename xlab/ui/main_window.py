@@ -36,7 +36,9 @@ from ..plotting import *
 from ..spectrum import _FILTER_MATERIALS, _FILTER_SPECS, _FILTERS
 from ..threads import *
 from ..denoising import (
-    DENOISE_ALGORITHMS, DENOISE_METHODS, denoise_volume,
+    DENOISE_ALGORITHMS, DENOISE_METHODS, DICTIONARY_GENERATORS,
+    DICTIONARY_PARAMETERS, dictionary_parameter_defaults,
+    generate_dictionary, denoise_volume,
 )
 from ..screw_detection import (
     SCREW_METHODS, SCREW_METHOD_KEYS, ScrewDetectionConfig,
@@ -81,9 +83,16 @@ class MedSimMainWindow(QMainWindow):
         self.denoise_method = ""
         self.denoise_enabled = False      # 三视图/三维是否显示降噪结果
         self.prior_volume = None          # 先验双边滤波的先验数据
-        self.denoise_dictionary = None    # 字典去噪的 4D 字典
+        self.denoise_dictionary = None    # 字典去噪的字典（按选择生成并缓存）
         self._prior_name = ""
-        self._dictionary_name = ""
+        self.dictionary_generator_name = ""
+        dictionary_defaults = dictionary_parameter_defaults()
+        self.dictionary_nmax_value = int(dictionary_defaults["N_max"])
+        self.dictionary_do3d_value = bool(dictionary_defaults["do3D"])
+        self._dictionary_cache_key = None
+        self.dictionary_generator_combo = None
+        self.dictionary_nmax_spin = None
+        self.dictionary_do3d_check = None
         self.denoise_param_widgets = {}
         self.screw_result = None
         self.presets_path = os.path.join(
@@ -2123,12 +2132,16 @@ class MedSimMainWindow(QMainWindow):
         while layout.rowCount():
             layout.removeRow(0)
         self.prior_status_label = None
-        self.dictionary_status_label = None
+        self.dictionary_generator_combo = None
+        self.dictionary_nmax_spin = None
+        self.dictionary_do3d_check = None
         self.denoise_param_widgets = {}
         method = self.denoise_combo.currentText()
         spec = DENOISE_ALGORITHMS.get(method)
         if spec is None:
             return
+        if "dictionary" in spec.get("extra_data", []):
+            self._build_dictionary_controls(layout, spec)
         for param in spec["parameters"]:
             kind = param.get("kind", "float")
             if kind == "bool":
@@ -2165,33 +2178,59 @@ class MedSimMainWindow(QMainWindow):
                 row_layout.addWidget(clear_button)
                 row_layout.addWidget(self.prior_status_label, 1)
                 layout.addRow("先验数据:", row)
-            elif key == "dictionary":
-                self.dictionary_status_label = QLabel(
-                    self._dictionary_status_text())
-                self.dictionary_status_label.setWordWrap(True)
-                load_button = QPushButton("加载…")
-                load_button.clicked.connect(self._load_denoise_dictionary)
-                clear_button = QPushButton("清除")
-                clear_button.clicked.connect(self._clear_denoise_dictionary)
-                row = QWidget()
-                row_layout = QHBoxLayout(row)
-                row_layout.setContentsMargins(0, 0, 0, 0)
-                row_layout.addWidget(load_button)
-                row_layout.addWidget(clear_button)
-                row_layout.addWidget(self.dictionary_status_label, 1)
-                layout.addRow("字典:", row)
+
+    def _build_dictionary_controls(self, layout, spec):
+        generators = list(spec.get("dictionary_generators")
+                          or DICTIONARY_GENERATORS)
+        combo = QComboBox()
+        combo.addItem("请选择")
+        combo.addItems(generators)
+        if self.dictionary_generator_name in generators:
+            combo.setCurrentText(self.dictionary_generator_name)
+        combo.currentTextChanged.connect(self._on_dictionary_generator_changed)
+        self.dictionary_generator_combo = combo
+        layout.addRow("字典生成:", combo)
+
+        for param in (spec.get("dictionary_parameters")
+                      or DICTIONARY_PARAMETERS):
+            if param.get("kind") == "bool":
+                widget = QCheckBox()
+                widget.setChecked(bool(self.dictionary_do3d_value))
+                widget.toggled.connect(self._on_dictionary_do3d_toggled)
+                self.dictionary_do3d_check = widget
+            else:
+                widget = self._int_spin(param["min"], param["max"],
+                                        self.dictionary_nmax_value,
+                                        param.get("suffix", ""),
+                                        max(1, int(param.get("step", 1))))
+                widget.valueChanged.connect(self._on_dictionary_nmax_changed)
+                self.dictionary_nmax_spin = widget
+            if param.get("tooltip"):
+                widget.setToolTip(param["tooltip"])
+            layout.addRow(param["label"] + ":", widget)
+
+    def _on_dictionary_generator_changed(self, text):
+        self.dictionary_generator_name = (
+            text if text in DICTIONARY_GENERATORS else "")
+        self._invalidate_dictionary_cache()
+
+    def _on_dictionary_nmax_changed(self, value):
+        self.dictionary_nmax_value = int(value)
+        self._invalidate_dictionary_cache()
+
+    def _on_dictionary_do3d_toggled(self, checked):
+        self.dictionary_do3d_value = bool(checked)
+        self._invalidate_dictionary_cache()
+
+    def _invalidate_dictionary_cache(self):
+        self.denoise_dictionary = None
+        self._dictionary_cache_key = None
 
     def _prior_status_text(self):
         if self.prior_volume is None:
             return "未加载（默认使用待处理数据本身）"
         return "%s %s" % (self._prior_name or "已加载",
                           tuple(int(v) for v in self.prior_volume.shape))
-
-    def _dictionary_status_text(self):
-        if self.denoise_dictionary is None:
-            return "未加载（自动生成 4×4×4 DCT 字典）"
-        return "%s %s" % (self._dictionary_name or "已加载",
-                          tuple(int(v) for v in self.denoise_dictionary.shape))
 
     def _collect_denoise_params(self):
         params = {}
@@ -2238,35 +2277,6 @@ class MedSimMainWindow(QMainWindow):
         label = getattr(self, "prior_status_label", None)
         if label is not None:
             label.setText(self._prior_status_text())
-
-    def _load_denoise_dictionary(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择字典文件", "", "NumPy 数组 (*.npy);;所有文件 (*)")
-        if not path:
-            return
-        try:
-            data = np.load(path)
-            if data.ndim != 4:
-                raise ValueError(
-                    "字典需为 4D 数组 (numElements, N_d1, N_d2, N_d3)")
-            data = np.ascontiguousarray(data, dtype=np.float32)
-        except Exception as exc:
-            self._error("字典加载失败：%s" % exc)
-            return
-        self.denoise_dictionary = data
-        self._dictionary_name = os.path.basename(path)
-        label = getattr(self, "dictionary_status_label", None)
-        if label is not None:
-            label.setText(self._dictionary_status_text())
-        self.status_bar.showMessage(
-            "字典已加载：%s %s" % (self._dictionary_name, data.shape))
-
-    def _clear_denoise_dictionary(self):
-        self.denoise_dictionary = None
-        self._dictionary_name = ""
-        label = getattr(self, "dictionary_status_label", None)
-        if label is not None:
-            label.setText(self._dictionary_status_text())
 
     def _on_denoise_toggled(self, checked):
         self.denoise_enabled = bool(checked)
@@ -2360,6 +2370,24 @@ class MedSimMainWindow(QMainWindow):
                     return
             extra["prior"] = prior
         if "dictionary" in spec.get("extra_data", []):
+            generator = self.dictionary_generator_name
+            if generator not in DICTIONARY_GENERATORS:
+                self._error(
+                    "请先选择一种字典：generateLegendreDictionary 或 "
+                    "generateDCTDictionary")
+                return
+            cache_key = (generator, int(self.dictionary_nmax_value),
+                         bool(self.dictionary_do3d_value))
+            if (self.denoise_dictionary is None
+                    or self._dictionary_cache_key != cache_key):
+                try:
+                    self.denoise_dictionary = generate_dictionary(
+                        generator, N_max=self.dictionary_nmax_value,
+                        do3D=self.dictionary_do3d_value)
+                except Exception as exc:
+                    self._error("字典生成失败：%s" % exc)
+                    return
+                self._dictionary_cache_key = cache_key
             extra["dictionary"] = self.denoise_dictionary
 
         started = time.perf_counter()
@@ -2718,6 +2746,9 @@ class MedSimMainWindow(QMainWindow):
             "seg3d_threshold": self.thresh3d_min.value(),
             "post_target": self.post_target_combo.currentText(),
             "denoise_method": self.denoise_combo.currentText(),
+            "dictionary_generator": self.dictionary_generator_name,
+            "dictionary_nmax": self.dictionary_nmax_value,
+            "dictionary_do3d": self.dictionary_do3d_value,
             "screw_method": self.screw_method_combo.currentText(),
             "screw_threshold": self.screw_threshold_spin.value(),
             "screw_min_length": self.screw_min_length_spin.value(),
@@ -2742,6 +2773,19 @@ class MedSimMainWindow(QMainWindow):
 
 
     def _apply_params(self, params):
+        dictionary_keys = ("dictionary_generator", "dictionary_nmax",
+                           "dictionary_do3d")
+        if "dictionary_generator" in params:
+            name = str(params["dictionary_generator"])
+            self.dictionary_generator_name = (
+                name if name in DICTIONARY_GENERATORS else "")
+        if "dictionary_nmax" in params:
+            nmax = int(params["dictionary_nmax"])
+            self.dictionary_nmax_value = max(2, min(16, nmax))
+        if "dictionary_do3d" in params:
+            self.dictionary_do3d_value = bool(params["dictionary_do3d"])
+        if any(key in params for key in dictionary_keys):
+            self._invalidate_dictionary_cache()
         pairs = (
             (self.ssd_spin, "ssd", float),
             (self.sid_spin, "sid", float),
@@ -2825,6 +2869,9 @@ class MedSimMainWindow(QMainWindow):
             self.fdk_mar_check.setChecked(bool(params["fdk_mar"]))
         if "drr_auto_spacing" in params:
             self.drr_auto_spacing_check.setChecked(bool(params["drr_auto_spacing"]))
+        if (self.denoise_combo.currentText() == "DictionaryDenoising"
+                and any(key in params for key in dictionary_keys)):
+            self._rebuild_denoise_param_widgets()
 
     def manage_presets(self):
         box = QMessageBox(self)

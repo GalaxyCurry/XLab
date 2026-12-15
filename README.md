@@ -136,7 +136,7 @@ accelerator.register("drr_project", drr_wrapper)
 - 窗宽/窗位控件位于“三维重建 → 三维渲染参数”，提供组织窗、骨窗、肺窗三个预设和自定义滑块；同时作用于三视图、斜切面以及三维体渲染的透明度传递函数。
 - 三维重建页分为“重建参数”和“三维渲染参数”两组：前者包含滤波核、短扫描/环扫描、MAR、输出体素上限/分辨率/间距；后者包含渲染方式、等值面阈值、窗口选择与窗宽窗位、表面平滑和空腔闭合。降噪已独立为“三维后处理”。
 - “三维后处理”页先选择处理对象（原始/导入数据 或 重建后数据），再执行降噪、三维分割或螺钉识别；降噪开关打开时三视图和三维渲染显示降噪结果，关闭时显示原数据。
-- 降噪算法按需求参数表提供 FWHM / windowRadius / spatialFWHM / intensityFWHM / scale / r / epsilon / numIter / sparsityThreshold / delta / beta / p / meanOverFirstDim 等参数，切换算法时界面动态重组控件；先验双边滤波可加载 .npy/.nii 先验，字典去噪可加载 4D 字典 (numElements,N_d1,N_d2,N_d3)，未加载时自动从体数据构建字典。BM3D 已移除。
+- 降噪算法按需求参数表提供 FWHM / windowRadius / spatialFWHM / intensityFWHM / scale / r / epsilon / numIter / sparsityThreshold / delta / beta / p / meanOverFirstDim 等参数，切换算法时界面动态重组控件；先验双边滤波可加载 .npy/.nii 先验；字典去噪需选择 generateLegendreDictionary 或 generateDCTDictionary，并设置 N_max 与 do3D 生成字典，必须选择一种字典后才能执行。BM3D 已移除。
 - 二维分割位于“DRR成像”页，作用于当前 DRR / 能谱影像；三维分割位于“三维后处理”页，作用于所选体数据。
 - 螺钉识别只预留算法接口（传统方法 / 深度学习），接入动态库后通过 `xlab.accel.accelerator.register("detect_screws", wrapper)` 生效。
 - 三维渲染默认使用体渲染，传递函数同时显示软组织和骨组织；需要只观察骨表面时可切换“面绘制 (Marching Cubes)”。
