@@ -22,6 +22,7 @@
 """
 
 from xlab.accel import accelerator
+from xlab.calibration import *
 from xlab.cbct import *
 from xlab.constants import *
 from xlab.constants import _SHEPP_LOGAN_3D
@@ -29,6 +30,7 @@ from xlab.denoising import *
 from xlab.drr import *
 from xlab.deps import *
 from xlab.fileio import *
+from xlab.knowledge import *
 from xlab.phantom import *
 from xlab.phantom import _PHANTOM_DEFAULTS
 from xlab.plotting import *
@@ -41,6 +43,7 @@ from xlab.segmentation import *
 from xlab.spectrum import *
 from xlab.spectrum import _FILTERS, _FILTER_MATERIALS, _FILTER_SPECS
 from xlab.threads import *
+from xlab.ui.knowledge_dialog import KnowledgeDialog
 from xlab.ui.main import main
 from xlab.ui.main_window import MedSimMainWindow
 from xlab.utils import *

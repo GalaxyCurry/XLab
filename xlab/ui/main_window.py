@@ -44,11 +44,16 @@ from ..screw_detection import (
     SCREW_METHODS, SCREW_METHOD_KEYS, ScrewDetectionConfig,
     ScrewDetectionResult, detect_screws,
 )
+from ..calibration import (
+    CALIBRATION_ITEMS, get_calibration_item,
+    run_calibration as execute_calibration,
+)
 from ..widgets.carm_view import CArmView
 from ..widgets.slice_view import SliceView
 from ..widgets.oblique_view import ObliqueView
 from ..widgets.measure_view import MeasureGraphicsView
 from ..widgets.mesh_view import MeshGraphicsView
+from .knowledge_dialog import KnowledgeDialog
 
 
 class MedSimMainWindow(QMainWindow):
@@ -94,7 +99,9 @@ class MedSimMainWindow(QMainWindow):
         self.dictionary_nmax_spin = None
         self.dictionary_do3d_check = None
         self.denoise_param_widgets = {}
+        self.calibration_param_widgets = {}
         self.screw_result = None
+        self._knowledge_dialog = None
         self.presets_path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(
                 os.path.abspath(__file__)))), "presets.json"
@@ -145,6 +152,8 @@ class MedSimMainWindow(QMainWindow):
         tool_menu = menu_bar.addMenu("工具")
         self._add_action(tool_menu, "参数预设管理", self.manage_presets)
         self._add_action(tool_menu, "测量工具", self.enable_measure)
+        tool_menu.addSeparator()
+        self._add_action(tool_menu, "知识学习记录", self.open_knowledge_records)
 
     def _create_toolbar(self):
         toolbar = QToolBar("主工具栏", self)
@@ -159,6 +168,8 @@ class MedSimMainWindow(QMainWindow):
         self._add_action(toolbar, "骨骼分割", self.run_bone_seg3d)
         toolbar.addSeparator()
         self._add_action(toolbar, "导出结果", self.export_result)
+        toolbar.addSeparator()
+        self._add_action(toolbar, "知识学习记录", self.open_knowledge_records)
 
     # ---------------------------- 中央多视图显示区 ----------------------------
     def _create_central_view(self):
@@ -960,6 +971,32 @@ class MedSimMainWindow(QMainWindow):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         widget = QWidget()
         layout = QVBoxLayout(widget)
+
+        # 0) 校准参数：按 CALIBRATION_ITEMS 动态生成（空气校准、几何校准等）
+        calibration_group = QGroupBox("校准参数")
+        calibration_layout = QVBoxLayout()
+        calibration_layout.addWidget(QLabel("校准项:"))
+        self.calibration_combo = QComboBox()
+        for item in CALIBRATION_ITEMS:
+            self.calibration_combo.addItem(item["label"], item["key"])
+        calibration_layout.addWidget(self.calibration_combo)
+        self.calibration_param_container = QWidget()
+        self.calibration_param_layout = QFormLayout(
+            self.calibration_param_container)
+        self.calibration_param_layout.setContentsMargins(0, 0, 0, 0)
+        self.calibration_param_layout.setLabelAlignment(
+            Qt.AlignmentFlag.AlignRight)
+        calibration_layout.addWidget(self.calibration_param_container)
+        btn_calibration = QPushButton("执行校准")
+        btn_calibration.setStyleSheet(
+            "QPushButton { padding: 8px; font-weight: bold; }")
+        btn_calibration.clicked.connect(self.run_calibration)
+        calibration_layout.addWidget(btn_calibration)
+        calibration_group.setLayout(calibration_layout)
+        layout.addWidget(calibration_group)
+        self.calibration_combo.currentIndexChanged.connect(
+            self._rebuild_calibration_params)
+        self._rebuild_calibration_params()
 
         # 1) 重建参数：FDK 锥形束参数 + 输出网格
         recon_group = QGroupBox("重建参数")
@@ -2124,6 +2161,39 @@ class MedSimMainWindow(QMainWindow):
         )
 
     # ---------------------------- 三维后处理 ----------------------------
+    def _create_param_widget(self, param, value=None):
+        """按参数元数据创建数值 / 整数 / 布尔控件（降噪、校准共用）。"""
+        kind = param.get("kind", "float")
+        initial = param["default"] if value is None else value
+        if kind == "bool":
+            widget = QCheckBox()
+            widget.setChecked(bool(initial))
+        elif kind == "int":
+            widget = self._int_spin(param["min"], param["max"], initial,
+                                    param.get("suffix", ""),
+                                    max(1, int(param.get("step", 1))))
+        else:
+            widget = self._spin(param["min"], param["max"], initial,
+                                param.get("suffix", ""),
+                                float(param.get("step", 0.1)),
+                                int(param.get("decimals", 2)))
+        if param.get("tooltip"):
+            widget.setToolTip(param["tooltip"])
+        return widget
+
+    @staticmethod
+    def _collect_widget_values(widgets):
+        """读取动态参数控件当前值。"""
+        values = {}
+        for name, widget in widgets.items():
+            if isinstance(widget, QCheckBox):
+                values[name] = bool(widget.isChecked())
+            elif isinstance(widget, QDoubleSpinBox):
+                values[name] = float(widget.value())
+            elif isinstance(widget, QSpinBox):
+                values[name] = int(widget.value())
+        return values
+
     def _rebuild_denoise_param_widgets(self, *_):
         """按当前算法的参数表动态生成参数控件。"""
         if not hasattr(self, "denoise_param_layout"):
@@ -2143,23 +2213,7 @@ class MedSimMainWindow(QMainWindow):
         if "dictionary" in spec.get("extra_data", []):
             self._build_dictionary_controls(layout, spec)
         for param in spec["parameters"]:
-            kind = param.get("kind", "float")
-            if kind == "bool":
-                widget = QCheckBox()
-                widget.setChecked(bool(param["default"]))
-            elif kind == "int":
-                widget = self._int_spin(param["min"], param["max"],
-                                        param["default"],
-                                        param.get("suffix", ""),
-                                        max(1, int(param.get("step", 1))))
-            else:
-                widget = self._spin(param["min"], param["max"],
-                                    param["default"],
-                                    param.get("suffix", ""),
-                                    float(param.get("step", 0.1)),
-                                    int(param.get("decimals", 2)))
-            if param.get("tooltip"):
-                widget.setToolTip(param["tooltip"])
+            widget = self._create_param_widget(param)
             layout.addRow(param["label"] + ":", widget)
             self.denoise_param_widgets[param["name"]] = widget
 
@@ -2194,19 +2248,15 @@ class MedSimMainWindow(QMainWindow):
         for param in (spec.get("dictionary_parameters")
                       or DICTIONARY_PARAMETERS):
             if param.get("kind") == "bool":
-                widget = QCheckBox()
-                widget.setChecked(bool(self.dictionary_do3d_value))
+                widget = self._create_param_widget(
+                    param, self.dictionary_do3d_value)
                 widget.toggled.connect(self._on_dictionary_do3d_toggled)
                 self.dictionary_do3d_check = widget
             else:
-                widget = self._int_spin(param["min"], param["max"],
-                                        self.dictionary_nmax_value,
-                                        param.get("suffix", ""),
-                                        max(1, int(param.get("step", 1))))
+                widget = self._create_param_widget(
+                    param, self.dictionary_nmax_value)
                 widget.valueChanged.connect(self._on_dictionary_nmax_changed)
                 self.dictionary_nmax_spin = widget
-            if param.get("tooltip"):
-                widget.setToolTip(param["tooltip"])
             layout.addRow(param["label"] + ":", widget)
 
     def _on_dictionary_generator_changed(self, text):
@@ -2233,15 +2283,7 @@ class MedSimMainWindow(QMainWindow):
                           tuple(int(v) for v in self.prior_volume.shape))
 
     def _collect_denoise_params(self):
-        params = {}
-        for name, widget in self.denoise_param_widgets.items():
-            if isinstance(widget, QCheckBox):
-                params[name] = bool(widget.isChecked())
-            elif isinstance(widget, QDoubleSpinBox):
-                params[name] = float(widget.value())
-            elif isinstance(widget, QSpinBox):
-                params[name] = int(widget.value())
-        return params
+        return self._collect_widget_values(self.denoise_param_widgets)
 
     def _load_prior_volume(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -2463,6 +2505,61 @@ class MedSimMainWindow(QMainWindow):
         self.status_bar.showMessage(
             "螺钉识别完成（%s）：共 %d 颗%s"
             % (method_text, count, ("，" + message) if message else ""), 12000)
+
+    # ---------------------------- 校准参数 ----------------------------
+    def _rebuild_calibration_params(self, *_):
+        """按当前校准项的参数表动态生成控件。"""
+        if not hasattr(self, "calibration_param_layout"):
+            return
+        layout = self.calibration_param_layout
+        while layout.rowCount():
+            layout.removeRow(0)
+        self.calibration_param_widgets = {}
+        item = get_calibration_item(self.calibration_combo.currentData())
+        if item is None:
+            return
+        for param in item["parameters"]:
+            widget = self._create_param_widget(param)
+            layout.addRow(param["label"] + ":", widget)
+            self.calibration_param_widgets[param["name"]] = widget
+
+    def _collect_calibration_params(self):
+        return self._collect_widget_values(self.calibration_param_widgets)
+
+    def run_calibration(self):
+        key = self.calibration_combo.currentData()
+        item = get_calibration_item(key)
+        if item is None:
+            self._error("未知校准项：%s" % key)
+            return
+        source, volume, spacing = self._postprocess_target()
+        if volume is None:
+            if source == "recon":
+                self._error("还没有重建后数据，请先在“三维重建”中执行重建")
+                return
+            try:
+                volume, spacing = self._ensure_ct()
+            except Exception as exc:
+                self._error("无法获取CT数据：%s" % exc)
+                return
+            source, volume, spacing = self._postprocess_target()
+        params = self._collect_calibration_params()
+        try:
+            result = execute_calibration(key, volume, spacing, params)
+        except NotImplementedError as exc:
+            self.status_bar.showMessage(str(exc), 12000)
+            if os.environ.get("XLAB_NO_DIALOG") != "1":
+                QMessageBox.information(self, "校准", str(exc))
+            return
+        except Exception as exc:
+            self._error("校准失败：%s" % exc)
+            return
+        message = ""
+        if isinstance(result, dict):
+            message = str(result.get("message", ""))
+        self.status_bar.showMessage(
+            "校准完成：%s%s"
+            % (item["label"], ("，" + message) if message else ""), 12000)
 
     # ---------------------------- 三维重建 ----------------------------
     def _fdk_config(self):
@@ -2710,6 +2807,24 @@ class MedSimMainWindow(QMainWindow):
             self.view_2d.clear_measurements()
             self.status_bar.showMessage("测量模式已关闭")
 
+    def open_knowledge_records(self):
+        """打开“知识学习记录”窗口；重复点击时复用已创建的窗口并刷新文档。"""
+        dialog = self._knowledge_dialog
+        if dialog is not None:
+            try:
+                dialog.reload()
+                dialog.show()
+                dialog.raise_()
+                dialog.activateWindow()
+                return
+            except RuntimeError:
+                self._knowledge_dialog = None
+        dialog = KnowledgeDialog(self)
+        self._knowledge_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     def _collect_params(self):
         return {
             "ssd": self.ssd_spin.value(),
@@ -2752,6 +2867,7 @@ class MedSimMainWindow(QMainWindow):
             "screw_method": self.screw_method_combo.currentText(),
             "screw_threshold": self.screw_threshold_spin.value(),
             "screw_min_length": self.screw_min_length_spin.value(),
+            "calibration_item": self.calibration_combo.currentData(),
             "recon_method": self.recon_method.currentText(),
             "recon_threshold": self.recon_thresh.value(),
             "recon_limit": self.recon_limit_spin.value(),
@@ -2869,6 +2985,11 @@ class MedSimMainWindow(QMainWindow):
             self.fdk_mar_check.setChecked(bool(params["fdk_mar"]))
         if "drr_auto_spacing" in params:
             self.drr_auto_spacing_check.setChecked(bool(params["drr_auto_spacing"]))
+        if "calibration_item" in params:
+            index = self.calibration_combo.findData(
+                str(params["calibration_item"]))
+            if index >= 0:
+                self.calibration_combo.setCurrentIndex(index)
         if (self.denoise_combo.currentText() == "DictionaryDenoising"
                 and any(key in params for key in dictionary_keys)):
             self._rebuild_denoise_param_widgets()
